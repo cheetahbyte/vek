@@ -2,6 +2,7 @@ package loader
 
 import (
 	"fmt"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"path/filepath"
@@ -15,14 +16,15 @@ import (
 
 const RapidPkgPath = "pgregory.net/rapid"
 
-// Target represents a single rapid.Check property discovered in a Go test function.
+// Target represents a single rapid.Check / rapid.MakeCheck property discovered in a Go test function.
 type Target struct {
-	TestName    string         // e.g. "TestCalculate"
+	TestName    string         // e.g. "TestCalculate" or "TestFoo/subtest"
 	PkgPath     string         // import path of the package under test (without .test suffix)
 	PkgDir      string         // filesystem directory of the package
-	CheckPos    token.Position // source position of rapid.Check call
+	CheckPos    token.Position // source position of rapid.Check / rapid.MakeCheck call
 	PropFunc    *ssa.Function  // callback func(*rapid.T)
 	FreeVars    []ssa.Value    // captured free variables if PropFunc came from MakeClosure
+	OuterFunc   *ssa.Function  // enclosing function where MakeClosure was created
 	Program     *ssa.Program
 	Sizes       types.Sizes
 	Unsupported string // non-empty if the Check call itself uses an unsupported pattern
@@ -88,10 +90,8 @@ func Load(dir string, patterns []string) ([]Target, error) {
 		if len(p.GoFiles) > 0 {
 			pkgDir = filepath.Dir(p.GoFiles[0])
 		}
-		// Strip any ".test" suffix from PkgPath; for external _test packages keep the base directory's import path.
 		pkgPath := strings.TrimSuffix(p.PkgPath, "_test")
 
-		// Collect members in deterministic order.
 		names := make([]string, 0, len(sp.Members))
 		for name := range sp.Members {
 			names = append(names, name)
@@ -110,7 +110,8 @@ func Load(dir string, patterns []string) ([]Target, error) {
 				continue
 			}
 
-			found := findRapidChecks(prog, p.TypesSizes, pkgPath, pkgDir, name, fn)
+			visited := make(map[*ssa.Function]bool)
+			found := findRapidChecks(prog, p.TypesSizes, pkgPath, pkgDir, name, fn, visited)
 			for _, tgt := range found {
 				key := fmt.Sprintf("%s:%s:%s:%d:%d", tgt.PkgDir, tgt.TestName, tgt.CheckPos.Filename, tgt.CheckPos.Line, tgt.CheckPos.Column)
 				if seen[key] {
@@ -142,8 +143,35 @@ func isTestFunc(fn *ssa.Function) bool {
 	return obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "testing" && obj.Name() == "T"
 }
 
-func findRapidChecks(prog *ssa.Program, sizes types.Sizes, pkgPath, pkgDir, testName string, fn *ssa.Function) []Target {
+func isTestingTRun(fn *ssa.Function) bool {
+	if fn == nil || fn.Name() != "Run" {
+		return false
+	}
+	recv := fn.Signature.Recv()
+	if recv == nil {
+		return false
+	}
+	ptr, ok := recv.Type().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := ptr.Elem().(*types.Named)
+	if !ok || named.Obj() == nil {
+		return false
+	}
+	return named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "testing" && named.Obj().Name() == "T"
+}
+
+func findRapidChecks(prog *ssa.Program, sizes types.Sizes, pkgPath, pkgDir, testName string, fn *ssa.Function, visited map[*ssa.Function]bool) []Target {
+	if fn == nil || fn.Blocks == nil || visited[fn] {
+		return nil
+	}
+	visited[fn] = true
+
 	var targets []Target
+	// Track rapid.MakeCheck(prop) results in this function so t.Run(name, makeCheckVal) gets the subtest name.
+	makeCheckByCall := make(map[*ssa.Call]ssa.Value)
+
 	for _, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
 			call, ok := instr.(*ssa.Call)
@@ -151,42 +179,89 @@ func findRapidChecks(prog *ssa.Program, sizes types.Sizes, pkgPath, pkgDir, test
 				continue
 			}
 			callee := call.Call.StaticCallee()
-			if callee == nil || callee.Pkg == nil || callee.Pkg.Pkg.Path() != RapidPkgPath {
-				continue
-			}
-			if callee.Name() != "Check" {
-				continue
-			}
-			if len(call.Call.Args) != 2 {
+			if callee == nil {
 				continue
 			}
 
-			pos := prog.Fset.Position(call.Pos())
-			tgt := Target{
-				TestName: testName,
-				PkgPath:  pkgPath,
-				PkgDir:   pkgDir,
-				CheckPos: pos,
-				Program:  prog,
-				Sizes:    sizes,
-			}
-
-			switch propArg := call.Call.Args[1].(type) {
-			case *ssa.Function:
-				tgt.PropFunc = propArg
-			case *ssa.MakeClosure:
-				if f, ok := propArg.Fn.(*ssa.Function); ok {
-					tgt.PropFunc = f
-					tgt.FreeVars = propArg.Bindings
-				} else {
-					tgt.Unsupported = fmt.Sprintf("rapid.Check callback closure has non-function target %T", propArg.Fn)
+			// 1. rapid.Check(t, prop)
+			if callee.Pkg != nil && callee.Pkg.Pkg != nil && callee.Pkg.Pkg.Path() == RapidPkgPath {
+				if callee.Name() == "Check" && len(call.Call.Args) == 2 {
+					targets = append(targets, buildTarget(prog, sizes, pkgPath, pkgDir, testName, fn, call.Pos(), call.Call.Args[1]))
+					continue
 				}
-			default:
-				tgt.Unsupported = fmt.Sprintf("rapid.Check callback is dynamic (%T), cannot resolve statically", propArg)
+				if callee.Name() == "MakeCheck" && len(call.Call.Args) == 1 {
+					makeCheckByCall[call] = call.Call.Args[0]
+					continue
+				}
 			}
 
-			targets = append(targets, tgt)
+			// 2. t.Run(subName, func(t *testing.T) { ... }) or t.Run(subName, rapid.MakeCheck(prop))
+			if isTestingTRun(callee) && len(call.Call.Args) == 3 {
+				subTestName := testName
+				if sub := constStringVal(call.Call.Args[1]); sub != "" {
+					subTestName = testName + "/" + sub
+				}
+				subArg := call.Call.Args[2]
+				// Case A: t.Run(subName, rapid.MakeCheck(prop))
+				if mcCall, ok := subArg.(*ssa.Call); ok {
+					if propArg, found := makeCheckByCall[mcCall]; found {
+						delete(makeCheckByCall, mcCall)
+						targets = append(targets, buildTarget(prog, sizes, pkgPath, pkgDir, subTestName, fn, mcCall.Pos(), propArg))
+						continue
+					}
+				}
+				// Case B: t.Run(subName, func(t *testing.T) { ... })
+				switch subFn := subArg.(type) {
+				case *ssa.Function:
+					targets = append(targets, findRapidChecks(prog, sizes, pkgPath, pkgDir, subTestName, subFn, visited)...)
+				case *ssa.MakeClosure:
+					if f, ok := subFn.Fn.(*ssa.Function); ok {
+						targets = append(targets, findRapidChecks(prog, sizes, pkgPath, pkgDir, subTestName, f, visited)...)
+					}
+				}
+			}
 		}
 	}
+
+	// Any remaining rapid.MakeCheck calls not directly consumed by t.Run in this function.
+	for mcCall, propArg := range makeCheckByCall {
+		targets = append(targets, buildTarget(prog, sizes, pkgPath, pkgDir, testName, fn, mcCall.Pos(), propArg))
+	}
+
 	return targets
+}
+
+func buildTarget(prog *ssa.Program, sizes types.Sizes, pkgPath, pkgDir, testName string, outerFn *ssa.Function, pos token.Pos, propArg ssa.Value) Target {
+	tgt := Target{
+		TestName:  testName,
+		PkgPath:   pkgPath,
+		PkgDir:    pkgDir,
+		CheckPos:  prog.Fset.Position(pos),
+		OuterFunc: outerFn,
+		Program:   prog,
+		Sizes:     sizes,
+	}
+
+	switch p := propArg.(type) {
+	case *ssa.Function:
+		tgt.PropFunc = p
+	case *ssa.MakeClosure:
+		if f, ok := p.Fn.(*ssa.Function); ok {
+			tgt.PropFunc = f
+			tgt.FreeVars = p.Bindings
+		} else {
+			tgt.Unsupported = fmt.Sprintf("rapid.Check callback closure has non-function target %T", p.Fn)
+		}
+	default:
+		tgt.Unsupported = fmt.Sprintf("rapid.Check callback is dynamic (%T), cannot resolve statically", propArg)
+	}
+	return tgt
+}
+
+func constStringVal(v ssa.Value) string {
+	c, ok := v.(*ssa.Const)
+	if !ok || c.Value == nil || c.Value.Kind() != constant.String {
+		return ""
+	}
+	return constant.StringVal(c.Value)
 }

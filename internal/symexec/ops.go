@@ -19,6 +19,32 @@ func (e *Engine) execBinOp(st *execState, ins *ssa.BinOp) bool {
 		return false
 	}
 
+	// Pointer equality / inequality.
+	if (lhs.kind == valPtr || lhs.kind == valNilPtr) && (rhs.kind == valPtr || rhs.kind == valNilPtr) {
+		if ins.Op == token.EQL || ins.Op == token.NEQ {
+			eq := samePtr(lhs, rhs)
+			if ins.Op == token.NEQ {
+				eq = !eq
+			}
+			frame.env[ins] = symVal{kind: valBool, expr: smt.BoolLit(eq)}
+			return true
+		}
+	}
+
+	// Struct equality / inequality.
+	if lhs.kind == valStruct && rhs.kind == valStruct && (ins.Op == token.EQL || ins.Op == token.NEQ) {
+		eqExpr, ok := e.structEq(lhs, rhs)
+		if !ok {
+			e.addUnknown(fmt.Sprintf("unsupported struct comparison (%s) at %s", ins.X.Type(), e.posStr(ins.Pos())))
+			return false
+		}
+		if ins.Op == token.NEQ {
+			eqExpr = smt.Not(eqExpr)
+		}
+		frame.env[ins] = symVal{kind: valBool, expr: eqExpr}
+		return true
+	}
+
 	// Boolean equality / inequality.
 	if lhs.kind == valBool && rhs.kind == valBool {
 		switch ins.Op {
@@ -258,10 +284,76 @@ func (e *Engine) execUnOp(st *execState, ins *ssa.UnOp) bool {
 		}
 		frame.env[ins] = symVal{kind: valInt, expr: smt.BVNot(x.expr), width: x.width, signed: x.signed}
 		return true
+	case token.MUL:
+		if x.kind == valNilPtr {
+			e.reportFailure(st, "runtime error: invalid memory address or nil pointer dereference", ins.Pos())
+			return false
+		}
+		if x.kind != valPtr {
+			e.addUnknown(fmt.Sprintf("unsupported pointer deref on %s at %s", ins.X.Type(), e.posStr(ins.Pos())))
+			return false
+		}
+		val, ok := st.readPtr(x)
+		if !ok {
+			e.addUnknown(fmt.Sprintf("invalid pointer deref at %s", e.posStr(ins.Pos())))
+			return false
+		}
+		if val.kind == valUnsupported {
+			e.addUnknown(fmt.Sprintf("%s at %s", val.reason, e.posStr(ins.Pos())))
+			return false
+		}
+		frame.env[ins] = val
+		return true
 	default:
 		e.addUnknown(fmt.Sprintf("unsupported unary op %s at %s", ins.Op, e.posStr(ins.Pos())))
 		return false
 	}
+}
+
+func samePtr(a, b symVal) bool {
+	if a.kind == valNilPtr && b.kind == valNilPtr {
+		return true
+	}
+	if a.kind != valPtr || b.kind != valPtr {
+		return false
+	}
+	if a.addr != b.addr || len(a.fieldPath) != len(b.fieldPath) {
+		return false
+	}
+	for i := range a.fieldPath {
+		if a.fieldPath[i] != b.fieldPath[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) structEq(a, b symVal) (smt.Expr, bool) {
+	if len(a.fields) != len(b.fields) {
+		return nil, false
+	}
+	var parts []smt.Expr
+	for i := range a.fields {
+		fa, fb := a.fields[i], b.fields[i]
+		if fa.kind != fb.kind {
+			return nil, false
+		}
+		switch fa.kind {
+		case valBool, valInt:
+			parts = append(parts, smt.Eq(fa.expr, fb.expr))
+		case valPtr, valNilPtr:
+			parts = append(parts, smt.BoolLit(samePtr(fa, fb)))
+		case valStruct:
+			sub, ok := e.structEq(fa, fb)
+			if !ok {
+				return nil, false
+			}
+			parts = append(parts, sub)
+		default:
+			return nil, false
+		}
+	}
+	return smt.And(parts...), true
 }
 
 func (e *Engine) execConvert(st *execState, ins *ssa.Convert) bool {

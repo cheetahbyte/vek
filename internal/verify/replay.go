@@ -52,7 +52,7 @@ func Replay(ctx context.Context, target loader.Target, cand symexec.Counterexamp
 	runCtx, cancel := context.WithTimeout(ctx, ReplayTimeout)
 	defer cancel()
 
-	runPattern := "^" + regexp.QuoteMeta(target.TestName) + "$"
+	runPattern := formatGoTestRunPattern(target.TestName)
 	cmd := exec.CommandContext(
 		runCtx,
 		"go", "test",
@@ -150,6 +150,14 @@ func containsExactLocation(s, loc string) bool {
 		}
 		start = start + i + 1
 	}
+}
+
+func formatGoTestRunPattern(testName string) string {
+	parts := strings.Split(testName, "/")
+	for i, p := range parts {
+		parts[i] = "^" + regexp.QuoteMeta(p) + "$"
+	}
+	return strings.Join(parts, "/")
 }
 
 func formatRapidGoSyntax(d symexec.ConcreteDraw) string {

@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/cheetahbyte/vek/internal/smt"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -20,26 +21,35 @@ const (
 	GenUnsignedInt
 )
 
-// GenSpec describes a supported v0.1 Rapid generator and its exact domain bounds.
+// GenSpec describes a supported Rapid generator and its domain bounds.
+// When HasSymbolicBounds is true, MinExpr/MaxExpr hold the symbolic SMT bounds
+// (and SMin/SMax or UMin/UMax are populated concretely from the Z3 model on counterexample extraction).
 type GenSpec struct {
 	Kind     GenKind
 	TypeName string // e.g. "bool", "int32", "uint64", "byte"
 	BitWidth int    // 1 for bool; 8, 16, 32, 64 for integers
 	Signed   bool
 
-	// Inclusive domain bounds for integer generators.
+	// Concrete inclusive domain bounds (always populated for constant bounds and ConcreteDraw).
 	SMin int64
 	SMax int64
 	UMin uint64
 	UMax uint64
+
+	// Symbolic inclusive domain bounds (non-nil for integer generators).
+	HasSymbolicBounds bool
+	MinExpr           smt.Expr
+	MaxExpr           smt.Expr
 }
 
 // DrawEvent records a single symbolic draw in exact execution order.
 type DrawEvent struct {
-	Index   int     // 0-based draw order
-	Label   string  // rapid label argument
-	VarName string  // SMT variable name
-	Spec    GenSpec // generator specification & domain bounds
+	Index      int     // 0-based draw order
+	Label      string  // rapid label argument
+	VarName    string  // SMT variable name for drawn value
+	MinVarName string  // optional SMT variable name for symbolic min bound
+	MaxVarName string  // optional SMT variable name for symbolic max bound
+	Spec       GenSpec // generator specification & domain bounds
 }
 
 // IsRapidPkg reports whether fn belongs to pgregory.net/rapid.
@@ -50,7 +60,6 @@ func IsRapidPkg(fn *ssa.Function) bool {
 	if fn.Pkg != nil && fn.Pkg.Pkg != nil && fn.Pkg.Pkg.Path() == RapidPkgPath {
 		return true
 	}
-	// Instantiated generic methods (e.g. (*Generator[int32]).Draw) may have Origin() in rapid.
 	if orig := fn.Origin(); orig != nil && orig.Pkg != nil && orig.Pkg.Pkg != nil {
 		return orig.Pkg.Pkg.Path() == RapidPkgPath
 	}
@@ -59,17 +68,20 @@ func IsRapidPkg(fn *ssa.Function) bool {
 
 // IsGeneratorDraw reports whether fn is (*pgregory.net/rapid.Generator[V]).Draw.
 func IsGeneratorDraw(fn *ssa.Function) bool {
-	if !IsRapidPkg(fn) {
-		return false
-	}
-	if fn.Name() != "Draw" {
+	if !IsRapidPkg(fn) || fn.Name() != "Draw" {
 		return false
 	}
 	recv := fn.Signature.Recv()
-	if recv == nil {
+	return recv != nil && strings.Contains(recv.Type().String(), "Generator[")
+}
+
+// IsGeneratorFilter reports whether fn is (*pgregory.net/rapid.Generator[V]).Filter.
+func IsGeneratorFilter(fn *ssa.Function) bool {
+	if !IsRapidPkg(fn) || fn.Name() != "Filter" {
 		return false
 	}
-	return strings.Contains(recv.Type().String(), "Generator[")
+	recv := fn.Signature.Recv()
+	return recv != nil && strings.Contains(recv.Type().String(), "Generator[")
 }
 
 // IsRapidTMethod reports whether fn is a method on *pgregory.net/rapid.T and returns its method name.
@@ -101,7 +113,7 @@ type ConstructorInfo struct {
 	TypeName string
 	BitWidth int
 	Signed   bool
-	Mode     BoundMode // None, Min, Max, Range
+	Mode     BoundMode
 }
 
 // BoundMode identifies how constructor arguments constrain an integer generator.
@@ -115,7 +127,6 @@ const (
 )
 
 // LookupConstructor resolves a supported rapid.* generator constructor by function name.
-// Returns (info, true) if supported in v0.1, or (_, false) if unsupported.
 func LookupConstructor(name string, sizes types.Sizes) (ConstructorInfo, bool) {
 	if name == "Bool" {
 		return ConstructorInfo{Kind: GenBool, TypeName: "bool", BitWidth: 1}, true
@@ -178,8 +189,8 @@ func LookupConstructor(name string, sizes types.Sizes) (ConstructorInfo, bool) {
 	return ConstructorInfo{}, false
 }
 
-// BuildGenSpec constructs a concrete GenSpec given constructor info and optional constant bounds.
-func BuildGenSpec(info ConstructorInfo, arg0, arg1 uint64) (GenSpec, error) {
+// BuildSymbolicGenSpec constructs a GenSpec with constant or symbolic SMT bound expressions.
+func BuildSymbolicGenSpec(info ConstructorInfo, minExpr, maxExpr smt.Expr) (GenSpec, error) {
 	if info.Kind == GenBool {
 		return GenSpec{
 			Kind:     GenBool,
@@ -189,58 +200,95 @@ func BuildGenSpec(info ConstructorInfo, arg0, arg1 uint64) (GenSpec, error) {
 	}
 
 	if info.Signed {
-		smin, smax := signedLimits(info.BitWidth)
+		smin, smax := SignedLimits(info.BitWidth)
+		loExpr := smt.Expr(smt.NewSignedBVLit(smin, info.BitWidth))
+		hiExpr := smt.Expr(smt.NewSignedBVLit(smax, info.BitWidth))
 		switch info.Mode {
-		case BoundNone:
-			// full range
 		case BoundMin:
-			smin = signExtend(arg0, info.BitWidth)
+			loExpr = minExpr
 		case BoundMax:
-			smax = signExtend(arg0, info.BitWidth)
+			hiExpr = maxExpr
 		case BoundRange:
-			smin = signExtend(arg0, info.BitWidth)
-			smax = signExtend(arg1, info.BitWidth)
+			loExpr = minExpr
+			hiExpr = maxExpr
 		}
-		if smin > smax {
-			return GenSpec{}, fmt.Errorf("invalid signed range [%d, %d]", smin, smax)
+
+		loLit, loConst := loExpr.(smt.BVLit)
+		hiLit, hiConst := hiExpr.(smt.BVLit)
+		if loConst && hiConst {
+			lo := smt.SignExtendValue(loLit.Value, info.BitWidth)
+			hi := smt.SignExtendValue(hiLit.Value, info.BitWidth)
+			if lo > hi {
+				return GenSpec{}, fmt.Errorf("invalid integer range [%d, %d]", lo, hi)
+			}
+			return GenSpec{
+				Kind:     GenSignedInt,
+				TypeName: info.TypeName,
+				BitWidth: info.BitWidth,
+				Signed:   true,
+				SMin:     lo,
+				SMax:     hi,
+				MinExpr:  loExpr,
+				MaxExpr:  hiExpr,
+			}, nil
 		}
+
 		return GenSpec{
-			Kind:     GenSignedInt,
-			TypeName: info.TypeName,
-			BitWidth: info.BitWidth,
-			Signed:   true,
-			SMin:     smin,
-			SMax:     smax,
+			Kind:              GenSignedInt,
+			TypeName:          info.TypeName,
+			BitWidth:          info.BitWidth,
+			Signed:            true,
+			HasSymbolicBounds: true,
+			MinExpr:           loExpr,
+			MaxExpr:           hiExpr,
 		}, nil
 	}
 
 	umin := uint64(0)
-	umax := unsignedMax(info.BitWidth)
+	umax := UnsignedMax(info.BitWidth)
+	loExpr := smt.Expr(smt.NewBVLit(umin, info.BitWidth))
+	hiExpr := smt.Expr(smt.NewBVLit(umax, info.BitWidth))
 	switch info.Mode {
-	case BoundNone:
-		// full range
 	case BoundMin:
-		umin = maskBits(arg0, info.BitWidth)
+		loExpr = minExpr
 	case BoundMax:
-		umax = maskBits(arg0, info.BitWidth)
+		hiExpr = maxExpr
 	case BoundRange:
-		umin = maskBits(arg0, info.BitWidth)
-		umax = maskBits(arg1, info.BitWidth)
+		loExpr = minExpr
+		hiExpr = maxExpr
 	}
-	if umin > umax {
-		return GenSpec{}, fmt.Errorf("invalid unsigned range [%d, %d]", umin, umax)
+
+	loLit, loConst := loExpr.(smt.BVLit)
+	hiLit, hiConst := hiExpr.(smt.BVLit)
+	if loConst && hiConst {
+		if loLit.Value > hiLit.Value {
+			return GenSpec{}, fmt.Errorf("invalid integer range [%d, %d]", loLit.Value, hiLit.Value)
+		}
+		return GenSpec{
+			Kind:     GenUnsignedInt,
+			TypeName: info.TypeName,
+			BitWidth: info.BitWidth,
+			Signed:   false,
+			UMin:     loLit.Value,
+			UMax:     hiLit.Value,
+			MinExpr:  loExpr,
+			MaxExpr:  hiExpr,
+		}, nil
 	}
+
 	return GenSpec{
-		Kind:     GenUnsignedInt,
-		TypeName: info.TypeName,
-		BitWidth: info.BitWidth,
-		Signed:   false,
-		UMin:     umin,
-		UMax:     umax,
+		Kind:              GenUnsignedInt,
+		TypeName:          info.TypeName,
+		BitWidth:          info.BitWidth,
+		Signed:            false,
+		HasSymbolicBounds: true,
+		MinExpr:           loExpr,
+		MaxExpr:           hiExpr,
 	}, nil
 }
 
-func signedLimits(width int) (int64, int64) {
+// SignedLimits returns the min and max int64 values for a signed bit width.
+func SignedLimits(width int) (int64, int64) {
 	switch width {
 	case 8:
 		return math.MinInt8, math.MaxInt8
@@ -255,7 +303,8 @@ func signedLimits(width int) (int64, int64) {
 	}
 }
 
-func unsignedMax(width int) uint64 {
+// UnsignedMax returns the max uint64 value for an unsigned bit width.
+func UnsignedMax(width int) uint64 {
 	switch width {
 	case 8:
 		return math.MaxUint8
@@ -268,20 +317,4 @@ func unsignedMax(width int) uint64 {
 	default:
 		panic(fmt.Sprintf("unsupported unsigned width %d", width))
 	}
-}
-
-func maskBits(v uint64, width int) uint64 {
-	if width >= 64 {
-		return v
-	}
-	return v & ((uint64(1) << width) - 1)
-}
-
-func signExtend(v uint64, width int) int64 {
-	v = maskBits(v, width)
-	if width >= 64 {
-		return int64(v)
-	}
-	shift := 64 - width
-	return int64(v<<shift) >> shift
 }

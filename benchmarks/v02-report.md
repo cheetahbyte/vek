@@ -2,19 +2,19 @@
 
 Data-driven evaluation of Vek v0.1 across real-world open-source Go projects using `pgregory.net/rapid` and a controlled mutation testing experiment comparing `Rapid (100k checks)` against `Vek`.
 
-## 1. Mutation Testing Experiment: Rapid (100k checks) vs Vek
+## 1. Mutation Testing Experiment: Rapid (100k checks × 5 seeds) vs Vek
 
-Five realistic mutations were introduced into working integer functions in [`benchmarks/mutation/testdata/mutants/mutants_test.go`](mutation/testdata/mutants/mutants_test.go) and evaluated with `go run ./benchmarks/mutation` (pre-compiled test binary for Rapid with `-rapid.checks=100000 -rapid.seed=1 -rapid.nofailfile`; full symbolic execution + mandatory concrete replay for Vek):
+Five realistic mutations were introduced into working integer functions in [`benchmarks/mutation/testdata/mutants/mutants_test.go`](mutation/testdata/mutants/mutants_test.go) and evaluated with `go run ./benchmarks/mutation` (pre-compiled test binary for Rapid with `-rapid.checks=100000 -rapid.nofailfile` across seeds `1..5`; full symbolic execution + mandatory concrete replay for Vek):
 
-| Mutation | Defect Pattern | Rapid (100k checks) | Vek (with concrete replay) |
+| Mutation | Defect Pattern | Rapid (100k × 5 seeds) | Vek (with concrete replay) |
 |---|---|---|---|
-| **Off-by-one error** | `n <= 65536` instead of `n <= 65535` over `[0, 1_000_000]` | **MISSED** (269ms) | **CAUGHT + REPLAY** (344ms) |
-| **Rare integer overflow** | `a <= 1.5e9 && b <= 1.5e9` still overflows `int32` sum | **CAUGHT** (7ms) | **CAUGHT + REPLAY** (284ms) |
-| **Incorrect comparison** | `units <= 100000` instead of `units < 100000` | **MISSED** (26ms) | **CAUGHT + REPLAY** (222ms) |
-| **Rare combination of inputs** | `version == 3 && flags == 7 && length == 4096` | **MISSED** (57ms) | **CAUGHT + REPLAY** (227ms) |
-| **Missing validation branch** | Unchecked `num / (denom - offset)` divide-by-zero | **CAUGHT** (6ms) | **CAUGHT + REPLAY** (300ms) |
+| **Off-by-one error** | `n <= 65536` instead of `n <= 65535` over `[0, 1_000_000]` | **0/5 seeds** (avg 70ms) | **CAUGHT + REPLAY** (371ms) |
+| **Rare integer overflow** | `a <= 1.5e9 && b <= 1.5e9` still overflows `int32` sum | **5/5 seeds** (avg 8ms) | **CAUGHT + REPLAY** (238ms) |
+| **Incorrect comparison** | `units <= 100000` instead of `units < 100000` | **0/5 seeds** (avg 25ms) | **CAUGHT + REPLAY** (247ms) |
+| **Rare combination of inputs** | `version == 3 && flags == 7 && length == 4096` | **0/5 seeds** (avg 46ms) | **CAUGHT + REPLAY** (238ms) |
+| **Missing validation branch** | Unchecked `num / (denom - offset)` divide-by-zero | **5/5 seeds** (avg 5ms) | **CAUGHT + REPLAY** (247ms) |
 
-**Takeaway:** Rapid's biased generator quickly catches failures near range extremes (`max`, `min`, small equal values like `1 == 1`), detecting 2/5 mutants in <10ms. Even at 100,000 checks, Rapid misses exact interior domain boundaries (`65536`, `100000`) and multi-variable combinations (`3, 7, 4096`). Vek deterministically catches and concretely replays all 5/5 in 222–344ms each.
+**Takeaway:** Across 500,000 total Rapid checks (5 seeds × 100k), Rapid consistently catches broad/extreme-value bugs (2/5 mutants, 5/5 seeds in <10ms) and consistently misses interior domain boundaries (`65536`, `100000`) and multi-variable combinations (`3, 7, 4096`) on **0/5 seeds**. Vek deterministically catches and concretely replays all 5/5 in ~240–370ms each.
 
 ---
 
@@ -40,7 +40,17 @@ Ran `vek -json -timeout=10s ./...` against five open-source Go repositories usin
 3. **Fast fail on unsupported constructs**:
    - Median time per property was **1.4ms** (average **11.7ms**), confirming that `UNKNOWN` detection is cheap and does not waste solver budget.
 
-### Pareto Breakdown of `UNKNOWN` Reasons (87 properties)
+### Post-Priority 1–4 Re-Benchmark (Closure Captures, Local Allocs/Structs, Dependent Bounds, `rapid.Filter`, Subtest/`MakeCheck` Discovery)
+
+After implementing Priorities 1–4:
+- Discovered properties on the 3 baseline OSS repos increased from **87 → 108** (via `t.Run` + `rapid.MakeCheck` discovery).
+- First real-world OSS property verified as **`PROVEN`**: `flyingmutant/rapid`'s `TestFailure_ImpossibleData` (`failure_external_test.go:25`, 5.0ms, 0 lines changed).
+- Conclusive rate on the 3 baseline repos is **1/108 (0.9%)**, with **0 false positives**.
+- Expanded sample with 3 additional OSS repos (`greatliontech/pb`: 45 properties, `sam-fakhreddine/fast-file-deletion`: 35 properties, `donvargax/itos`: 0 properties): **0/80 conclusive** — dominated by `[]string` / `[N]string` arrays, `rapid.StringMatching`, `rapid.Custom`, and captured `*testing.T` (`t.TempDir()`).
+
+**Conclusion:** Removing Priorities 1–4 exposed the true second-layer wall: real-world Go Rapid suites rarely test pure integers/structs in isolation. Hitting ≥20% conclusive verification on real-world OSS repos requires **bounded slices + strings + `SampledFrom`/`Custom` + core `strings.*` stdlib models** (Priorities 5–6).
+
+### Baseline Pareto Breakdown of `UNKNOWN` Reasons (87 properties)
 
 | Count | Category / Reason |
 |---:|---|

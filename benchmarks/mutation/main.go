@@ -33,7 +33,8 @@ func main() {
 		{Category: "Missing validation branch", TestName: "TestMutantMissingValidation"},
 	}
 
-	// Pre-load SSA once for Vek (and measure total per-test verification + concrete replay time).
+	seeds := []int{1, 2, 3, 4, 5}
+
 	targets, err := loader.Load(mutantsDir, []string{"./..."})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loader.Load: %v\n", err)
@@ -44,7 +45,6 @@ func main() {
 		targetByName[t.TestName] = t
 	}
 
-	// Pre-compile the test binary once so Rapid's timing measures execution, not compilation.
 	testBin := filepath.Join(os.TempDir(), "vek-mutants.test")
 	defer os.Remove(testBin)
 	compileCmd := exec.Command("go", "test", "-c", "-o", testBin, ".")
@@ -54,31 +54,33 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("%-28s | %-22s | %-28s\n", "Mutation", "Rapid (100k checks)", "Vek (with concrete replay)")
-	fmt.Println("-----------------------------+------------------------+-----------------------------")
+	fmt.Printf("%-28s | %-26s | %-28s\n", "Mutation", "Rapid (100k x 5 seeds)", "Vek (with concrete replay)")
+	fmt.Println("-----------------------------+----------------------------+-----------------------------")
 
 	ctx := context.Background()
 	cfg := symexec.DefaultConfig()
 
 	for _, s := range specs {
-		// 1. Run Rapid with 100,000 checks (deterministic seed=1 for reproducibility, nofailfile).
-		rStart := time.Now()
-		rCmd := exec.Command(testBin,
-			"-test.run=^"+s.TestName+"$",
-			"-rapid.checks=100000",
-			"-rapid.seed=1",
-			"-rapid.nofailfile",
-		)
-		rCmd.Dir = mutantsDir
-		rErr := rCmd.Run()
-		rDur := time.Since(rStart)
-
-		rapidStatus := fmt.Sprintf("MISSED (%dms)", rDur.Milliseconds())
-		if rErr != nil {
-			rapidStatus = fmt.Sprintf("CAUGHT (%dms)", rDur.Milliseconds())
+		caught := 0
+		var totalDur time.Duration
+		for _, seed := range seeds {
+			rStart := time.Now()
+			rCmd := exec.Command(testBin,
+				"-test.run=^"+s.TestName+"$",
+				"-rapid.checks=100000",
+				fmt.Sprintf("-rapid.seed=%d", seed),
+				"-rapid.nofailfile",
+			)
+			rCmd.Dir = mutantsDir
+			rErr := rCmd.Run()
+			totalDur += time.Since(rStart)
+			if rErr != nil {
+				caught++
+			}
 		}
+		avgMs := totalDur.Milliseconds() / int64(len(seeds))
+		rapidStatus := fmt.Sprintf("%d/%d seeds (avg %dms)", caught, len(seeds), avgMs)
 
-		// 2. Run Vek with mandatory concrete replay.
 		tgt := targetByName[s.TestName]
 		vStart := time.Now()
 		res := symexec.Check(ctx, tgt, cfg, verify.NewReplayFunc(ctx, tgt))
@@ -89,6 +91,6 @@ func main() {
 			vekStatus = fmt.Sprintf("CAUGHT+REPLAY (%dms)", vDur.Milliseconds())
 		}
 
-		fmt.Printf("%-28s | %-22s | %-28s\n", s.Category, rapidStatus, vekStatus)
+		fmt.Printf("%-28s | %-26s | %-28s\n", s.Category, rapidStatus, vekStatus)
 	}
 }

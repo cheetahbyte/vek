@@ -24,6 +24,11 @@ const (
 	valGenerator
 	valRapidT
 	valTuple
+	valPtr
+	valNilPtr
+	valStruct
+	valClosure
+	valUnsupported
 	valVarargsArray
 	valVarargsElemPtr
 	valVarargsSlice
@@ -31,16 +36,24 @@ const (
 )
 
 type symVal struct {
-	kind    valKind
-	expr    smt.Expr
-	width   int
-	signed  bool
-	str     string
-	gen     rapidmodel.GenSpec
-	tuple   []symVal
-	varargs []symVal
-	elemIdx int
-	boxed   *symVal
+	kind       valKind
+	expr       smt.Expr
+	width      int
+	signed     bool
+	str        string
+	gen        rapidmodel.GenSpec
+	filters    []symVal // filter closures attached to a valGenerator
+	tuple      []symVal
+	addr       int
+	fieldPath  []int
+	structType *types.Struct
+	fields     []symVal
+	fn         *ssa.Function
+	bindings   []symVal
+	reason     string
+	varargs    []symVal
+	elemIdx    int
+	boxed      *symVal
 }
 
 type callFrame struct {
@@ -52,17 +65,15 @@ type callFrame struct {
 	resumeBlock *ssa.BasicBlock
 	resumeIdx   int
 	callInstr   *ssa.Call
+
+	// Optional hook invoked when this frame returns (used for rapid.Filter predicates).
+	onReturn func(st *execState, ret symVal)
 }
 
 func (f *callFrame) clone() *callFrame {
 	envCopy := make(map[ssa.Value]symVal, len(f.env))
 	for k, v := range f.env {
-		if v.kind == valVarargsArray {
-			arr := make([]symVal, len(v.varargs))
-			copy(arr, v.varargs)
-			v.varargs = arr
-		}
-		envCopy[k] = v
+		envCopy[k] = cloneSymVal(v)
 	}
 	visitsCopy := make(map[*ssa.BasicBlock]int, len(f.blockVisits))
 	for k, v := range f.blockVisits {
@@ -75,13 +86,16 @@ func (f *callFrame) clone() *callFrame {
 		resumeBlock: f.resumeBlock,
 		resumeIdx:   f.resumeIdx,
 		callInstr:   f.callInstr,
+		onReturn:    f.onReturn,
 	}
 }
 
 type execState struct {
-	frames []*callFrame
-	draws  []rapidmodel.DrawEvent
-	steps  int
+	frames   []*callFrame
+	draws    []rapidmodel.DrawEvent
+	mem      map[int]symVal
+	nextAddr int
+	steps    int
 }
 
 func (s *execState) clone() *execState {
@@ -91,10 +105,19 @@ func (s *execState) clone() *execState {
 	}
 	draws := make([]rapidmodel.DrawEvent, len(s.draws))
 	copy(draws, s.draws)
+	var memCopy map[int]symVal
+	if len(s.mem) > 0 {
+		memCopy = make(map[int]symVal, len(s.mem))
+		for k, v := range s.mem {
+			memCopy[k] = cloneSymVal(v)
+		}
+	}
 	return &execState{
-		frames: frames,
-		draws:  draws,
-		steps:  s.steps,
+		frames:   frames,
+		draws:    draws,
+		mem:      memCopy,
+		nextAddr: s.nextAddr,
+		steps:    s.steps,
 	}
 }
 
@@ -138,12 +161,6 @@ func Check(ctx context.Context, target loader.Target, cfg Config, replay ReplayF
 		res.Duration = time.Since(start)
 		return res
 	}
-	if len(target.FreeVars) > 0 {
-		res.Outcome = OutcomeUnknown
-		res.Details = []string{"rapid.Check callback captures outer variables (closures with free variables are unsupported in v0.1)"}
-		res.Duration = time.Since(start)
-		return res
-	}
 
 	if cfg.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -184,6 +201,9 @@ func Check(ctx context.Context, target loader.Target, cfg Config, replay ReplayF
 	initState := &execState{
 		frames: []*callFrame{rootFrame},
 	}
+
+	// Bind any captured outer closure variables safely.
+	eng.bindOuterFreeVars(initState, rootFrame)
 
 	eng.enterBlock(initState, target.PropFunc.Blocks[0], -1)
 
@@ -298,6 +318,21 @@ func (e *Engine) runFrom(st *execState, block *ssa.BasicBlock, startIdx int) {
 			if e.execCall(st, block, instrIdx, ins) == callTerminate {
 				return
 			}
+		case *ssa.MakeClosure:
+			fn, ok := ins.Fn.(*ssa.Function)
+			if !ok {
+				e.addUnknown(fmt.Sprintf("unsupported closure target %T at %s", ins.Fn, e.posStr(ins.Pos())))
+				return
+			}
+			bindings := make([]symVal, len(ins.Bindings))
+			for i, b := range ins.Bindings {
+				bv, ok := e.evalValue(frame, b)
+				if !ok {
+					return
+				}
+				bindings[i] = bv
+			}
+			frame.env[ins] = symVal{kind: valClosure, fn: fn, bindings: bindings}
 		case *ssa.Extract:
 			tup, ok := e.evalValue(frame, ins.Tuple)
 			if !ok {
@@ -308,8 +343,39 @@ func (e *Engine) runFrom(st *execState, block *ssa.BasicBlock, startIdx int) {
 				return
 			}
 			frame.env[ins] = tup.tuple[ins.Index]
+		case *ssa.Field:
+			sv, ok := e.evalValue(frame, ins.X)
+			if !ok {
+				return
+			}
+			if sv.kind != valStruct || ins.Field < 0 || ins.Field >= len(sv.fields) {
+				e.addUnknown(fmt.Sprintf("unsupported struct field read at %s", e.posStr(ins.Pos())))
+				return
+			}
+			fv := sv.fields[ins.Field]
+			if fv.kind == valUnsupported {
+				e.addUnknown(fmt.Sprintf("%s at %s", fv.reason, e.posStr(ins.Pos())))
+				return
+			}
+			frame.env[ins] = fv
+		case *ssa.FieldAddr:
+			pv, ok := e.evalValue(frame, ins.X)
+			if !ok {
+				return
+			}
+			if pv.kind == valNilPtr {
+				e.reportFailure(st, "runtime error: invalid memory address or nil pointer dereference", ins.Pos())
+				return
+			}
+			if pv.kind != valPtr {
+				e.addUnknown(fmt.Sprintf("unsupported field address on %s at %s", ins.X.Type(), e.posStr(ins.Pos())))
+				return
+			}
+			newPath := make([]int, len(pv.fieldPath)+1)
+			copy(newPath, pv.fieldPath)
+			newPath[len(pv.fieldPath)] = ins.Field
+			frame.env[ins] = symVal{kind: valPtr, addr: pv.addr, fieldPath: newPath}
 
-		// Lightweight handling ONLY for varargs arrays created for t.Fatal("...") / t.Error("...") diagnostics.
 		case *ssa.Alloc:
 			if ins.Comment == "varargs" {
 				if arr, ok := ins.Type().Underlying().(*types.Pointer); ok {
@@ -320,6 +386,12 @@ func (e *Engine) runFrom(st *execState, block *ssa.BasicBlock, startIdx int) {
 						}
 						continue
 					}
+				}
+			}
+			if ptrType, ok := ins.Type().Underlying().(*types.Pointer); ok {
+				if zv, ok := e.zeroValue(ptrType.Elem(), false); ok {
+					frame.env[ins] = st.allocCell(zv)
+					continue
 				}
 			}
 			e.addUnknown(fmt.Sprintf("unsupported allocation (%s) at %s", ins.Type(), e.posStr(ins.Pos())))
@@ -361,6 +433,15 @@ func (e *Engine) runFrom(st *execState, block *ssa.BasicBlock, startIdx int) {
 			if addr.kind == valVarargsElemPtr && addr.elemIdx >= 0 && addr.elemIdx < len(addr.varargs) {
 				addr.varargs[addr.elemIdx] = val
 				continue
+			}
+			if addr.kind == valNilPtr {
+				e.reportFailure(st, "runtime error: invalid memory address or nil pointer dereference", ins.Pos())
+				return
+			}
+			if addr.kind == valPtr {
+				if st.writePtr(addr, val) {
+					continue
+				}
 			}
 			e.addUnknown(fmt.Sprintf("unsupported store at %s", e.posStr(ins.Pos())))
 			return
@@ -414,12 +495,17 @@ func (e *Engine) runFrom(st *execState, block *ssa.BasicBlock, startIdx int) {
 				return
 			}
 
-			// Pop callee frame and resume caller after the call instruction.
+			// Pop callee frame and resume caller (or run onReturn hook).
+			onRet := frame.onReturn
 			resumeBlock := frame.resumeBlock
 			resumeIdx := frame.resumeIdx
 			callInstr := frame.callInstr
 
 			st.frames = st.frames[:len(st.frames)-1]
+			if onRet != nil {
+				onRet(st, retVal)
+				return
+			}
 			caller := st.top()
 			if hasRet {
 				caller.env[callInstr] = retVal
@@ -460,17 +546,28 @@ func (e *Engine) execCall(st *execState, block *ssa.BasicBlock, instrIdx int, in
 	}
 
 	callee := ins.Call.StaticCallee()
+	var freeBindings []symVal
+
 	if callee == nil {
-		e.addUnknown(fmt.Sprintf("unsupported dynamic function call at %s", e.posStr(ins.Pos())))
-		return callTerminate
+		// Check if it's a known closure value.
+		cv, ok := e.evalValue(frame, ins.Call.Value)
+		if !ok {
+			return callTerminate
+		}
+		if cv.kind != valClosure || cv.fn == nil {
+			e.addUnknown(fmt.Sprintf("unsupported dynamic function call at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		callee = cv.fn
+		freeBindings = cv.bindings
 	}
 
 	// 1. Handle pgregory.net/rapid calls inline.
 	if rapidmodel.IsRapidPkg(callee) {
-		return e.execRapidCall(st, ins, callee)
+		return e.execRapidCall(st, block, instrIdx, ins, callee)
 	}
 
-	// 2. Direct call to a pure helper function whose SSA body is available.
+	// 2. Direct call to a pure helper function or closure whose SSA body is available.
 	if callee.Blocks == nil {
 		e.addUnknown(fmt.Sprintf("unsupported external function call %s at %s", callee.String(), e.posStr(ins.Pos())))
 		return callTerminate
@@ -491,7 +588,7 @@ func (e *Engine) execCall(st *execState, block *ssa.BasicBlock, instrIdx int, in
 
 	calleeFrame := &callFrame{
 		fn:          callee,
-		env:         make(map[ssa.Value]symVal, len(callee.Params)),
+		env:         make(map[ssa.Value]symVal, len(callee.Params)+len(callee.FreeVars)),
 		blockVisits: make(map[*ssa.BasicBlock]int),
 		resumeBlock: block,
 		resumeIdx:   instrIdx + 1,
@@ -500,6 +597,11 @@ func (e *Engine) execCall(st *execState, block *ssa.BasicBlock, instrIdx int, in
 	for i, param := range callee.Params {
 		calleeFrame.env[param] = args[i]
 	}
+	for i, fv := range callee.FreeVars {
+		if i < len(freeBindings) {
+			calleeFrame.env[fv] = freeBindings[i]
+		}
+	}
 
 	st.frames = append(st.frames, calleeFrame)
 	e.enterBlock(st, callee.Blocks[0], -1)
@@ -507,10 +609,35 @@ func (e *Engine) execCall(st *execState, block *ssa.BasicBlock, instrIdx int, in
 }
 
 // execRapidCall handles pgregory.net/rapid calls inline.
-func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Function) callResult {
+func (e *Engine) execRapidCall(st *execState, block *ssa.BasicBlock, instrIdx int, ins *ssa.Call, callee *ssa.Function) callResult {
 	frame := st.top()
 
-	// 1. (*Generator[V]).Draw(t, label)
+	// 1. (*Generator[V]).Filter(fn)
+	if rapidmodel.IsGeneratorFilter(callee) {
+		if len(ins.Call.Args) != 2 {
+			e.addUnknown(fmt.Sprintf("unexpected rapid.Filter arity at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		genVal, ok := e.evalValue(frame, ins.Call.Args[0])
+		if !ok || genVal.kind != valGenerator {
+			e.addUnknown(fmt.Sprintf("unsupported generator passed to Filter at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		predVal, ok := e.evalValue(frame, ins.Call.Args[1])
+		if !ok {
+			return callTerminate
+		}
+		if predVal.kind != valClosure || predVal.fn == nil || predVal.fn.Blocks == nil {
+			e.addUnknown(fmt.Sprintf("unsupported filter predicate at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		newGen := cloneSymVal(genVal)
+		newGen.filters = append(newGen.filters, predVal)
+		frame.env[ins] = newGen
+		return callContinue
+	}
+
+	// 2. (*Generator[V]).Draw(t, label)
 	if rapidmodel.IsGeneratorDraw(callee) {
 		if len(ins.Call.Args) != 3 {
 			e.addUnknown(fmt.Sprintf("unexpected rapid.Draw arity at %s", e.posStr(ins.Pos())))
@@ -537,7 +664,8 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 		}
 
 		e.nextVarID++
-		varName := fmt.Sprintf("draw_%d", e.nextVarID)
+		id := e.nextVarID
+		varName := fmt.Sprintf("draw_%d", id)
 		spec := genVal.gen
 
 		var smtVar smt.Var
@@ -552,38 +680,99 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 			return callTerminate
 		}
 
-		// Assert exact generator domain constraints.
+		var minVarName, maxVarName string
+		var drawnVal symVal
+
+		// Assert exact generator domain constraints (constant or dependent/symbolic).
 		switch spec.Kind {
 		case rapidmodel.GenSignedInt:
-			lo := smt.NewSignedBVLit(spec.SMin, spec.BitWidth)
-			hi := smt.NewSignedBVLit(spec.SMax, spec.BitWidth)
+			lo := spec.MinExpr
+			hi := spec.MaxExpr
+			if lo == nil {
+				lo = smt.NewSignedBVLit(spec.SMin, spec.BitWidth)
+			}
+			if hi == nil {
+				hi = smt.NewSignedBVLit(spec.SMax, spec.BitWidth)
+			}
+			if spec.HasSymbolicBounds {
+				minVarName = fmt.Sprintf("draw_min_%d", id)
+				maxVarName = fmt.Sprintf("draw_max_%d", id)
+				minV := smt.Var{Name: minVarName, Sort_: smt.BVSort(spec.BitWidth)}
+				maxV := smt.Var{Name: maxVarName, Sort_: smt.BVSort(spec.BitWidth)}
+				if err := e.solver.DeclareConst(minV); err != nil {
+					e.addUnknown(fmt.Sprintf("solver declare-const failed: %v", err))
+					return callTerminate
+				}
+				if err := e.solver.DeclareConst(maxV); err != nil {
+					e.addUnknown(fmt.Sprintf("solver declare-const failed: %v", err))
+					return callTerminate
+				}
+				if err := e.solver.Assert(smt.And(smt.Eq(minV, lo), smt.Eq(maxV, hi))); err != nil {
+					e.addUnknown(fmt.Sprintf("solver assert bound vars failed: %v", err))
+					return callTerminate
+				}
+			}
 			if err := e.solver.Assert(smt.And(smt.BVSGe(smtVar, lo), smt.BVSLe(smtVar, hi))); err != nil {
 				e.addUnknown(fmt.Sprintf("solver assert domain failed: %v", err))
 				return callTerminate
 			}
-			frame.env[ins] = symVal{kind: valInt, expr: smtVar, width: spec.BitWidth, signed: true}
+			drawnVal = symVal{kind: valInt, expr: smtVar, width: spec.BitWidth, signed: true}
+
 		case rapidmodel.GenUnsignedInt:
-			lo := smt.NewBVLit(spec.UMin, spec.BitWidth)
-			hi := smt.NewBVLit(spec.UMax, spec.BitWidth)
+			lo := spec.MinExpr
+			hi := spec.MaxExpr
+			if lo == nil {
+				lo = smt.NewBVLit(spec.UMin, spec.BitWidth)
+			}
+			if hi == nil {
+				hi = smt.NewBVLit(spec.UMax, spec.BitWidth)
+			}
+			if spec.HasSymbolicBounds {
+				minVarName = fmt.Sprintf("draw_min_%d", id)
+				maxVarName = fmt.Sprintf("draw_max_%d", id)
+				minV := smt.Var{Name: minVarName, Sort_: smt.BVSort(spec.BitWidth)}
+				maxV := smt.Var{Name: maxVarName, Sort_: smt.BVSort(spec.BitWidth)}
+				if err := e.solver.DeclareConst(minV); err != nil {
+					e.addUnknown(fmt.Sprintf("solver declare-const failed: %v", err))
+					return callTerminate
+				}
+				if err := e.solver.DeclareConst(maxV); err != nil {
+					e.addUnknown(fmt.Sprintf("solver declare-const failed: %v", err))
+					return callTerminate
+				}
+				if err := e.solver.Assert(smt.And(smt.Eq(minV, lo), smt.Eq(maxV, hi))); err != nil {
+					e.addUnknown(fmt.Sprintf("solver assert bound vars failed: %v", err))
+					return callTerminate
+				}
+			}
 			if err := e.solver.Assert(smt.And(smt.BVUGe(smtVar, lo), smt.BVULe(smtVar, hi))); err != nil {
 				e.addUnknown(fmt.Sprintf("solver assert domain failed: %v", err))
 				return callTerminate
 			}
-			frame.env[ins] = symVal{kind: valInt, expr: smtVar, width: spec.BitWidth, signed: false}
+			drawnVal = symVal{kind: valInt, expr: smtVar, width: spec.BitWidth, signed: false}
+
 		case rapidmodel.GenBool:
-			frame.env[ins] = symVal{kind: valBool, expr: smtVar}
+			drawnVal = symVal{kind: valBool, expr: smtVar}
 		}
 
+		frame.env[ins] = drawnVal
 		st.draws = append(st.draws, rapidmodel.DrawEvent{
-			Index:   len(st.draws),
-			Label:   label,
-			VarName: varName,
-			Spec:    spec,
+			Index:      len(st.draws),
+			Label:      label,
+			VarName:    varName,
+			MinVarName: minVarName,
+			MaxVarName: maxVarName,
+			Spec:       spec,
 		})
+
+		if len(genVal.filters) > 0 {
+			e.applyFilters(st, block, instrIdx+1, drawnVal, genVal.filters, 0)
+			return callTerminate
+		}
 		return callContinue
 	}
 
-	// 2. (*rapid.T) methods
+	// 3. (*rapid.T) methods
 	if method, ok := rapidmodel.IsRapidTMethod(callee); ok {
 		switch method {
 		case "Fatal", "Fatalf", "Error", "Errorf", "Fail", "FailNow":
@@ -591,7 +780,6 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 			e.reportFailure(st, reason, ins.Pos())
 			return callTerminate
 		case "Skip", "Skipf", "SkipNow":
-			// Valid assumption rejection — discard path immediately without executing further instructions.
 			e.pathsExplored++
 			return callTerminate
 		case "Log", "Logf", "Helper":
@@ -602,50 +790,151 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 		}
 	}
 
-	// 3. Supported rapid.* generator constructors
+	// 4. Supported rapid.* generator constructors (constant OR dependent symbolic bounds).
 	info, ok := rapidmodel.LookupConstructor(callee.Name(), e.target.Sizes)
 	if !ok {
 		e.addUnknown(fmt.Sprintf("unsupported rapid call rapid.%s at %s", callee.Name(), e.posStr(ins.Pos())))
 		return callTerminate
 	}
 
-	var arg0, arg1 uint64
+	var minExpr, maxExpr smt.Expr
 	switch info.Mode {
 	case rapidmodel.BoundNone:
-		// no args
-	case rapidmodel.BoundMin, rapidmodel.BoundMax:
+	case rapidmodel.BoundMin:
 		if len(ins.Call.Args) != 1 {
 			e.addUnknown(fmt.Sprintf("unexpected argument count for rapid.%s at %s", callee.Name(), e.posStr(ins.Pos())))
 			return callTerminate
 		}
-		v, ok := e.evalConstBits(frame, ins.Call.Args[0])
-		if !ok {
-			e.addUnknown(fmt.Sprintf("non-constant bound in rapid.%s at %s (dynamic bounds unsupported in v0.1)", callee.Name(), e.posStr(ins.Pos())))
+		v, ok := e.evalValue(frame, ins.Call.Args[0])
+		if !ok || v.kind != valInt {
+			e.addUnknown(fmt.Sprintf("unsupported bound in rapid.%s at %s", callee.Name(), e.posStr(ins.Pos())))
 			return callTerminate
 		}
-		arg0 = v
+		minExpr = v.expr
+	case rapidmodel.BoundMax:
+		if len(ins.Call.Args) != 1 {
+			e.addUnknown(fmt.Sprintf("unexpected argument count for rapid.%s at %s", callee.Name(), e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		v, ok := e.evalValue(frame, ins.Call.Args[0])
+		if !ok || v.kind != valInt {
+			e.addUnknown(fmt.Sprintf("unsupported bound in rapid.%s at %s", callee.Name(), e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		maxExpr = v.expr
 	case rapidmodel.BoundRange:
 		if len(ins.Call.Args) != 2 {
 			e.addUnknown(fmt.Sprintf("unexpected argument count for rapid.%s at %s", callee.Name(), e.posStr(ins.Pos())))
 			return callTerminate
 		}
-		v0, ok0 := e.evalConstBits(frame, ins.Call.Args[0])
-		v1, ok1 := e.evalConstBits(frame, ins.Call.Args[1])
-		if !ok0 || !ok1 {
-			e.addUnknown(fmt.Sprintf("non-constant bounds in rapid.%s at %s (dynamic bounds unsupported in v0.1)", callee.Name(), e.posStr(ins.Pos())))
+		v0, ok0 := e.evalValue(frame, ins.Call.Args[0])
+		v1, ok1 := e.evalValue(frame, ins.Call.Args[1])
+		if !ok0 || !ok1 || v0.kind != valInt || v1.kind != valInt {
+			e.addUnknown(fmt.Sprintf("unsupported bounds in rapid.%s at %s", callee.Name(), e.posStr(ins.Pos())))
 			return callTerminate
 		}
-		arg0, arg1 = v0, v1
+		minExpr, maxExpr = v0.expr, v1.expr
 	}
 
-	spec, err := rapidmodel.BuildGenSpec(info, arg0, arg1)
+	spec, err := rapidmodel.BuildSymbolicGenSpec(info, minExpr, maxExpr)
 	if err != nil {
-		// Invalid range causes rapid to panic at runtime.
 		e.reportFailure(st, err.Error(), ins.Pos())
 		return callTerminate
 	}
+
+	// For symbolic bounds, Rapid panics if min > max. Check feasibility of invalid range!
+	if spec.HasSymbolicBounds {
+		var invalidRange smt.Expr
+		if spec.Signed {
+			invalidRange = smt.BVSGt(spec.MinExpr, spec.MaxExpr)
+		} else {
+			invalidRange = smt.BVUGt(spec.MinExpr, spec.MaxExpr)
+		}
+		sat, err := e.checkFeasible(invalidRange)
+		if err != nil {
+			e.addUnknown(fmt.Sprintf("solver error checking range validity at %s: %v", e.posStr(ins.Pos()), err))
+			return callTerminate
+		}
+		if sat == smt.StatusUnknown {
+			e.addUnknown(fmt.Sprintf("solver returned unknown checking range validity at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		if sat == smt.StatusSat {
+			if err := e.solver.Push(); err == nil {
+				_ = e.solver.Assert(invalidRange)
+				if s2, err2 := e.solver.CheckSat(e.ctx); err2 == nil && s2 == smt.StatusSat {
+					e.reportFailure(st, "invalid integer range", ins.Pos())
+				}
+				_ = e.solver.Pop()
+			}
+			if e.foundFail != nil {
+				return callTerminate
+			}
+		}
+		if err := e.solver.Assert(smt.Not(invalidRange)); err != nil {
+			e.addUnknown(fmt.Sprintf("solver assert valid range failed: %v", err))
+			return callTerminate
+		}
+	}
+
 	frame.env[ins] = symVal{kind: valGenerator, gen: spec}
 	return callContinue
+}
+
+// applyFilters evaluates attached rapid.Filter predicates in order, asserting each returns true,
+// and then resumes the caller block at resumeIdx.
+func (e *Engine) applyFilters(st *execState, resumeBlock *ssa.BasicBlock, resumeIdx int, drawn symVal, filters []symVal, idx int) {
+	if idx >= len(filters) {
+		e.runFrom(st, resumeBlock, resumeIdx)
+		return
+	}
+	pred := filters[idx]
+	predFrame := &callFrame{
+		fn:          pred.fn,
+		env:         make(map[ssa.Value]symVal, len(pred.fn.Params)+len(pred.fn.FreeVars)),
+		blockVisits: make(map[*ssa.BasicBlock]int),
+		onReturn: func(st *execState, ret symVal) {
+			if ret.kind != valBool {
+				e.addUnknown("rapid.Filter predicate did not return bool")
+				return
+			}
+			sat, err := e.checkFeasible(ret.expr)
+			if err != nil {
+				e.addUnknown(fmt.Sprintf("solver error checking rapid.Filter: %v", err))
+				return
+			}
+			if sat == smt.StatusUnknown {
+				e.addUnknown("solver returned unknown checking rapid.Filter")
+				return
+			}
+			if sat == smt.StatusUnsat {
+				// Filter rejects this path; discard cleanly.
+				e.pathsExplored++
+				return
+			}
+			if err := e.solver.Push(); err != nil {
+				e.addUnknown(fmt.Sprintf("solver push error: %v", err))
+				return
+			}
+			if err := e.solver.Assert(ret.expr); err != nil {
+				_ = e.solver.Pop()
+				e.addUnknown(fmt.Sprintf("solver assert filter error: %v", err))
+				return
+			}
+			e.applyFilters(st, resumeBlock, resumeIdx, drawn, filters, idx+1)
+			_ = e.solver.Pop()
+		},
+	}
+	if len(pred.fn.Params) == 1 {
+		predFrame.env[pred.fn.Params[0]] = drawn
+	}
+	for i, fv := range pred.fn.FreeVars {
+		if i < len(pred.bindings) {
+			predFrame.env[fv] = pred.bindings[i]
+		}
+	}
+	st.frames = append(st.frames, predFrame)
+	e.enterBlock(st, pred.fn.Blocks[0], -1)
 }
 
 func (e *Engine) execIf(st *execState, block *ssa.BasicBlock, ins *ssa.If) {
@@ -662,7 +951,6 @@ func (e *Engine) execIf(st *execState, block *ssa.BasicBlock, ins *ssa.If) {
 	thenBlock := block.Succs[0]
 	elseBlock := block.Succs[1]
 
-	// Fast path for constant boolean conditions.
 	if lit, isLit := condVal.expr.(smt.BoolLit); isLit {
 		if lit {
 			e.enterBlock(st, thenBlock, predIndexOf(thenBlock, block))
@@ -690,7 +978,6 @@ func (e *Engine) execIf(st *execState, block *ssa.BasicBlock, ins *ssa.If) {
 		e.addUnknown(fmt.Sprintf("solver returned unknown on false branch at %s", e.posStr(ins.Pos())))
 	}
 
-	// Check path budget before exploring branches.
 	if e.pathsExplored >= e.cfg.MaxPaths {
 		e.addBounded(fmt.Sprintf("path bound exceeded (max %d paths)", e.cfg.MaxPaths))
 		return
@@ -779,12 +1066,19 @@ func (e *Engine) reportFailure(st *execState, reason string, pos token.Pos) {
 		return
 	}
 
-	vars := make([]smt.Var, len(st.draws))
-	for i, d := range st.draws {
+	var vars []smt.Var
+	for _, d := range st.draws {
 		if d.Spec.Kind == rapidmodel.GenBool {
-			vars[i] = smt.Var{Name: d.VarName, Sort_: smt.BoolSort}
+			vars = append(vars, smt.Var{Name: d.VarName, Sort_: smt.BoolSort})
 		} else {
-			vars[i] = smt.Var{Name: d.VarName, Sort_: smt.BVSort(d.Spec.BitWidth)}
+			bvSort := smt.BVSort(d.Spec.BitWidth)
+			vars = append(vars, smt.Var{Name: d.VarName, Sort_: bvSort})
+			if d.MinVarName != "" {
+				vars = append(vars, smt.Var{Name: d.MinVarName, Sort_: bvSort})
+			}
+			if d.MaxVarName != "" {
+				vars = append(vars, smt.Var{Name: d.MaxVarName, Sort_: bvSort})
+			}
 		}
 	}
 
@@ -796,10 +1090,21 @@ func (e *Engine) reportFailure(st *execState, reason string, pos token.Pos) {
 
 	draws := make([]ConcreteDraw, len(st.draws))
 	for i, d := range st.draws {
+		spec := d.Spec
+		if spec.HasSymbolicBounds {
+			if spec.Signed {
+				spec.SMin = vals[d.MinVarName].Signed()
+				spec.SMax = vals[d.MaxVarName].Signed()
+			} else {
+				spec.UMin = vals[d.MinVarName].Uint64
+				spec.UMax = vals[d.MaxVarName].Uint64
+			}
+			spec.HasSymbolicBounds = false
+		}
 		draws[i] = ConcreteDraw{
 			Index: d.Index,
 			Label: d.Label,
-			Spec:  d.Spec,
+			Spec:  spec,
 			Value: vals[d.VarName],
 		}
 	}
@@ -837,12 +1142,18 @@ func (e *Engine) reportFailure(st *execState, reason string, pos token.Pos) {
 
 func (e *Engine) evalValue(frame *callFrame, v ssa.Value) (symVal, bool) {
 	if existing, ok := frame.env[v]; ok {
+		if existing.kind == valUnsupported {
+			e.addUnknown(existing.reason)
+			return symVal{}, false
+		}
 		return existing, true
 	}
 
 	switch c := v.(type) {
 	case *ssa.Const:
 		return e.evalConst(c)
+	case *ssa.Function:
+		return symVal{kind: valClosure, fn: c}, true
 	default:
 		e.addUnknown(fmt.Sprintf("unsupported SSA value %T (%s)", v, v.Type()))
 		return symVal{}, false
@@ -850,8 +1161,23 @@ func (e *Engine) evalValue(frame *callFrame, v ssa.Value) (symVal, bool) {
 }
 
 func (e *Engine) evalConst(c *ssa.Const) (symVal, bool) {
+	v, ok := e.evalConstSilent(c)
+	if ok {
+		return v, true
+	}
 	if c.Value == nil {
 		e.addUnknown(fmt.Sprintf("unsupported nil constant of type %s", c.Type()))
+	} else {
+		e.addUnknown(fmt.Sprintf("unsupported constant kind %v (%s)", c.Value.Kind(), c.Type()))
+	}
+	return symVal{}, false
+}
+
+func (e *Engine) evalConstSilent(c *ssa.Const) (symVal, bool) {
+	if c.Value == nil {
+		if _, isPtr := c.Type().Underlying().(*types.Pointer); isPtr {
+			return symVal{kind: valNilPtr}, true
+		}
 		return symVal{}, false
 	}
 	switch c.Value.Kind() {
@@ -862,13 +1188,11 @@ func (e *Engine) evalConst(c *ssa.Const) (symVal, bool) {
 	case constant.Int:
 		width, signed, isInt := e.intTypeInfo(c.Type())
 		if !isInt {
-			e.addUnknown(fmt.Sprintf("unsupported integer constant type %s", c.Type()))
 			return symVal{}, false
 		}
 		if signed {
 			iv, ok := constant.Int64Val(c.Value)
 			if !ok {
-				e.addUnknown(fmt.Sprintf("signed integer constant out of int64 range: %s", c.Value))
 				return symVal{}, false
 			}
 			return symVal{
@@ -880,7 +1204,6 @@ func (e *Engine) evalConst(c *ssa.Const) (symVal, bool) {
 		}
 		uv, ok := constant.Uint64Val(c.Value)
 		if !ok {
-			e.addUnknown(fmt.Sprintf("unsigned integer constant out of uint64 range: %s", c.Value))
 			return symVal{}, false
 		}
 		return symVal{
@@ -890,21 +1213,8 @@ func (e *Engine) evalConst(c *ssa.Const) (symVal, bool) {
 			signed: false,
 		}, true
 	default:
-		e.addUnknown(fmt.Sprintf("unsupported constant kind %v (%s)", c.Value.Kind(), c.Type()))
 		return symVal{}, false
 	}
-}
-
-func (e *Engine) evalConstBits(frame *callFrame, v ssa.Value) (uint64, bool) {
-	val, ok := e.evalValue(frame, v)
-	if !ok || val.kind != valInt {
-		return 0, false
-	}
-	lit, ok := val.expr.(smt.BVLit)
-	if !ok {
-		return 0, false
-	}
-	return lit.Value, true
 }
 
 func (e *Engine) evalConstInt(v ssa.Value) (int64, bool) {
@@ -955,7 +1265,6 @@ func (e *Engine) intTypeInfo(t types.Type) (width int, signed bool, ok bool) {
 }
 
 func (e *Engine) extractRapidFailureReason(frame *callFrame, method string, args []ssa.Value) string {
-	// args[0] is receiver (*rapid.T).
 	switch method {
 	case "Fail", "FailNow":
 		return fmt.Sprintf("t.%s()", method)
@@ -1016,6 +1325,3 @@ func predIndexOf(succ, pred *ssa.BasicBlock) int {
 	}
 	return -1
 }
-
-// Unused import guard: constant is used in evalConst/evalConstInt.
-var _ = constant.Int
