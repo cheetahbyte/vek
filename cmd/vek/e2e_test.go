@@ -130,6 +130,23 @@ func TestUnknownUnsupported(t *testing.T) {
 		}
 	})
 }
+
+func TestSkipTerminatesPath(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		x := rapid.Int8().Draw(t, "x")
+		if x >= 0 {
+			t.Skip("skipping non-negative")
+			t.Fatal("unreachable after skip")
+		}
+		if x >= 0 {
+			t.Fatal("impossible")
+		}
+	})
+}
+
+func TestTwoChecksOnOneLine(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) { _ = rapid.Bool().Draw(t, "a") }); rapid.Check(t, func(t *rapid.T) { _ = rapid.Bool().Draw(t, "b") })
+}
 `
 	if err := os.WriteFile(filepath.Join(tmpDir, "calculate_test.go"), []byte(calculateTest), 0o644); err != nil {
 		t.Fatal(err)
@@ -251,6 +268,27 @@ func TestUnknownUnsupported(t *testing.T) {
 		res := byName["TestUnknownUnsupported"]
 		if res.Outcome != symexec.OutcomeUnknown {
 			t.Fatalf("TestUnknownUnsupported: expected UNKNOWN, got %v (details=%v)", res.Outcome, res.Details)
+		}
+	}
+
+	// 8. Skip strictly terminates path without executing subsequent t.Fatal
+	{
+		res := byName["TestSkipTerminatesPath"]
+		if res.Outcome != symexec.OutcomeProven {
+			t.Fatalf("TestSkipTerminatesPath: expected PROVEN, got %v (details=%v)", res.Outcome, res.Details)
+		}
+	}
+
+	// 9. Multiple rapid.Check calls on the same line are all discovered
+	{
+		count := 0
+		for _, tgt := range targets {
+			if tgt.TestName == "TestTwoChecksOnOneLine" {
+				count++
+			}
+		}
+		if count != 2 {
+			t.Fatalf("TestTwoChecksOnOneLine: expected 2 targets on same line, got %d", count)
 		}
 	}
 }

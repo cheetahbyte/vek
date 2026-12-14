@@ -112,7 +112,7 @@ func Load(dir string, patterns []string) ([]Target, error) {
 
 			found := findRapidChecks(prog, p.TypesSizes, pkgPath, pkgDir, name, fn)
 			for _, tgt := range found {
-				key := fmt.Sprintf("%s:%s:%s:%d", tgt.PkgDir, tgt.TestName, tgt.CheckPos.Filename, tgt.CheckPos.Line)
+				key := fmt.Sprintf("%s:%s:%s:%d:%d", tgt.PkgDir, tgt.TestName, tgt.CheckPos.Filename, tgt.CheckPos.Line, tgt.CheckPos.Column)
 				if seen[key] {
 					continue
 				}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -79,23 +80,76 @@ func Replay(ctx context.Context, target loader.Target, cand symexec.Counterexamp
 		return false, "test passed during concrete replay", nil
 	}
 
-	// Verify the failure was actually triggered by our failfile (rapid reports "after 0 tests:"
-	// and references our failfile path when checkFailFile reproduces the failure).
+	return verifyReplayOutput(output, tmpPath, cand)
+}
+
+// verifyReplayOutput strictly validates that the go test output proves:
+// 1. Failure was triggered by tmpPath on check 0 ("after 0 tests:").
+// 2. Drawn values in "Failed test output:" match cand.Draws in exact count, order, label, and value.
+// 3. The exact failure source location (file:line) appears in the failure output.
+func verifyReplayOutput(output, tmpPath string, cand symexec.Counterexample) (bool, string, error) {
 	if !strings.Contains(output, tmpPath) || !strings.Contains(output, "after 0 tests:") {
 		return false, "test failed, but failure was not attributed to the injected failfile", nil
 	}
 
-	// Verify that the drawn values printed by rapid match our counterexample.
-	// Note: rapid logs draws using fmt "%#v", which formats unsigned integers as 0x%x.
-	for _, d := range cand.Draws {
-		expectedVal := formatRapidGoSyntax(d)
-		expectedLine := fmt.Sprintf("[rapid] draw %s: %s", d.Label, expectedVal)
-		if !strings.Contains(output, expectedLine) {
-			return false, fmt.Sprintf("replayed draw mismatch: expected %q in rapid output", expectedLine), nil
+	// Isolate the final failed-test replay section emitted by rapid's checkTB.
+	const marker = "Failed test output:"
+	idx := strings.LastIndex(output, marker)
+	if idx < 0 {
+		return false, "rapid output missing 'Failed test output:' section", nil
+	}
+	failedSection := output[idx+len(marker):]
+
+	// Extract all "[rapid] draw <label>: <val>" entries in exact execution order.
+	actualDraws := extractRapidDraws(failedSection)
+	if len(actualDraws) != len(cand.Draws) {
+		return false, fmt.Sprintf("replayed draw count mismatch: got %d draws (%v), expected %d", len(actualDraws), actualDraws, len(cand.Draws)), nil
+	}
+	for i, d := range cand.Draws {
+		expected := fmt.Sprintf("%s: %s", d.Label, formatRapidGoSyntax(d))
+		if actualDraws[i] != expected {
+			return false, fmt.Sprintf("replayed draw #%d mismatch: got %q, expected %q", i, actualDraws[i], expected), nil
+		}
+	}
+
+	// Confirm the failure source location (basename:line with non-digit boundary).
+	if cand.FailPos.IsValid() {
+		loc := fmt.Sprintf("%s:%d", filepath.Base(cand.FailPos.Filename), cand.FailPos.Line)
+		if !containsExactLocation(output, loc) {
+			return false, fmt.Sprintf("replayed failure location mismatch: expected %q in output", loc), nil
 		}
 	}
 
 	return true, "confirmed", nil
+}
+
+// extractRapidDraws extracts exact "<label>: <value>" strings from "[rapid] draw ..." lines in order.
+func extractRapidDraws(section string) []string {
+	const prefix = "[rapid] draw "
+	var draws []string
+	for _, line := range strings.Split(section, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if pos := strings.Index(line, prefix); pos >= 0 {
+			draws = append(draws, line[pos+len(prefix):])
+		}
+	}
+	return draws
+}
+
+// containsExactLocation reports whether s contains loc ("file.go:14") not immediately followed by another digit.
+func containsExactLocation(s, loc string) bool {
+	start := 0
+	for {
+		i := strings.Index(s[start:], loc)
+		if i < 0 {
+			return false
+		}
+		end := start + i + len(loc)
+		if end >= len(s) || s[end] < '0' || s[end] > '9' {
+			return true
+		}
+		start = start + i + 1
+	}
 }
 
 func formatRapidGoSyntax(d symexec.ConcreteDraw) string {

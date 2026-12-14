@@ -295,16 +295,7 @@ func (e *Engine) runFrom(st *execState, block *ssa.BasicBlock, startIdx int) {
 				return
 			}
 		case *ssa.Call:
-			if e.execCall(st, block, instrIdx, ins) {
-				// Callee took over execution (and will resume at instrIdx+1 on return).
-				return
-			}
-			// If execCall returned false, either it completed inline (rapid call) or errored.
-			if e.foundFail != nil {
-				return
-			}
-			if _, ok := frame.env[ins]; !ok && !isVoidCall(ins) {
-				// Error or skip terminated this path.
+			if e.execCall(st, block, instrIdx, ins) == callTerminate {
 				return
 			}
 		case *ssa.Extract:
@@ -453,48 +444,47 @@ func (e *Engine) runFrom(st *execState, block *ssa.BasicBlock, startIdx int) {
 	}
 }
 
-func isVoidCall(ins *ssa.Call) bool {
-	sig := ins.Call.Signature()
-	return sig != nil && sig.Results().Len() == 0
-}
+type callResult int
 
-// execCall executes a call instruction.
-// It returns true if control transferred into a callee (which will resume caller on return),
-// or false if handled inline (rapid calls) or terminated due to failure/skip/unknown.
-func (e *Engine) execCall(st *execState, block *ssa.BasicBlock, instrIdx int, ins *ssa.Call) bool {
+const (
+	callContinue  callResult = iota // completed inline; continue executing next instruction
+	callTerminate                   // callee took over, or path terminated (fail/skip/unknown/bounded)
+)
+
+// execCall executes a call instruction and returns whether the current block loop should continue or terminate.
+func (e *Engine) execCall(st *execState, block *ssa.BasicBlock, instrIdx int, ins *ssa.Call) callResult {
 	frame := st.top()
 	if ins.Call.IsInvoke() {
 		e.addUnknown(fmt.Sprintf("unsupported interface method call %s at %s", ins.Call.Method.Name(), e.posStr(ins.Pos())))
-		return true // stop current loop
+		return callTerminate
 	}
 
 	callee := ins.Call.StaticCallee()
 	if callee == nil {
 		e.addUnknown(fmt.Sprintf("unsupported dynamic function call at %s", e.posStr(ins.Pos())))
-		return true
+		return callTerminate
 	}
 
 	// 1. Handle pgregory.net/rapid calls inline.
 	if rapidmodel.IsRapidPkg(callee) {
-		ok := e.execRapidCall(st, ins, callee)
-		return !ok // if !ok, terminate current path
+		return e.execRapidCall(st, ins, callee)
 	}
 
 	// 2. Direct call to a pure helper function whose SSA body is available.
 	if callee.Blocks == nil {
 		e.addUnknown(fmt.Sprintf("unsupported external function call %s at %s", callee.String(), e.posStr(ins.Pos())))
-		return true
+		return callTerminate
 	}
 	if len(st.frames) >= e.cfg.MaxCallDepth {
 		e.addBounded(fmt.Sprintf("call depth bound exceeded (%d) calling %s", e.cfg.MaxCallDepth, callee.Name()))
-		return true
+		return callTerminate
 	}
 
 	args := make([]symVal, len(ins.Call.Args))
 	for i, arg := range ins.Call.Args {
 		v, ok := e.evalValue(frame, arg)
 		if !ok {
-			return true
+			return callTerminate
 		}
 		args[i] = v
 	}
@@ -513,31 +503,30 @@ func (e *Engine) execCall(st *execState, block *ssa.BasicBlock, instrIdx int, in
 
 	st.frames = append(st.frames, calleeFrame)
 	e.enterBlock(st, callee.Blocks[0], -1)
-	return true
+	return callTerminate
 }
 
 // execRapidCall handles pgregory.net/rapid calls inline.
-// Returns true to continue executing the current block, false to terminate this path.
-func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Function) bool {
+func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Function) callResult {
 	frame := st.top()
 
 	// 1. (*Generator[V]).Draw(t, label)
 	if rapidmodel.IsGeneratorDraw(callee) {
 		if len(ins.Call.Args) != 3 {
 			e.addUnknown(fmt.Sprintf("unexpected rapid.Draw arity at %s", e.posStr(ins.Pos())))
-			return false
+			return callTerminate
 		}
 		genVal, ok := e.evalValue(frame, ins.Call.Args[0])
 		if !ok {
-			return false
+			return callTerminate
 		}
 		if genVal.kind != valGenerator {
 			e.addUnknown(fmt.Sprintf("unsupported generator passed to Draw at %s", e.posStr(ins.Pos())))
-			return false
+			return callTerminate
 		}
 		labelVal, ok := e.evalValue(frame, ins.Call.Args[2])
 		if !ok {
-			return false
+			return callTerminate
 		}
 		label := ""
 		if labelVal.kind == valStringConst {
@@ -560,7 +549,7 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 
 		if err := e.solver.DeclareConst(smtVar); err != nil {
 			e.addUnknown(fmt.Sprintf("solver declare-const failed: %v", err))
-			return false
+			return callTerminate
 		}
 
 		// Assert exact generator domain constraints.
@@ -570,7 +559,7 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 			hi := smt.NewSignedBVLit(spec.SMax, spec.BitWidth)
 			if err := e.solver.Assert(smt.And(smt.BVSGe(smtVar, lo), smt.BVSLe(smtVar, hi))); err != nil {
 				e.addUnknown(fmt.Sprintf("solver assert domain failed: %v", err))
-				return false
+				return callTerminate
 			}
 			frame.env[ins] = symVal{kind: valInt, expr: smtVar, width: spec.BitWidth, signed: true}
 		case rapidmodel.GenUnsignedInt:
@@ -578,7 +567,7 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 			hi := smt.NewBVLit(spec.UMax, spec.BitWidth)
 			if err := e.solver.Assert(smt.And(smt.BVUGe(smtVar, lo), smt.BVULe(smtVar, hi))); err != nil {
 				e.addUnknown(fmt.Sprintf("solver assert domain failed: %v", err))
-				return false
+				return callTerminate
 			}
 			frame.env[ins] = symVal{kind: valInt, expr: smtVar, width: spec.BitWidth, signed: false}
 		case rapidmodel.GenBool:
@@ -591,7 +580,7 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 			VarName: varName,
 			Spec:    spec,
 		})
-		return true
+		return callContinue
 	}
 
 	// 2. (*rapid.T) methods
@@ -600,16 +589,16 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 		case "Fatal", "Fatalf", "Error", "Errorf", "Fail", "FailNow":
 			reason := e.extractRapidFailureReason(frame, method, ins.Call.Args)
 			e.reportFailure(st, reason, ins.Pos())
-			return false
+			return callTerminate
 		case "Skip", "Skipf", "SkipNow":
-			// Valid assumption rejection — discard path without failing.
+			// Valid assumption rejection — discard path immediately without executing further instructions.
 			e.pathsExplored++
-			return false
+			return callTerminate
 		case "Log", "Logf", "Helper":
-			return true
+			return callContinue
 		default:
 			e.addUnknown(fmt.Sprintf("unsupported (*rapid.T).%s call at %s", method, e.posStr(ins.Pos())))
-			return false
+			return callTerminate
 		}
 	}
 
@@ -617,7 +606,7 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 	info, ok := rapidmodel.LookupConstructor(callee.Name(), e.target.Sizes)
 	if !ok {
 		e.addUnknown(fmt.Sprintf("unsupported rapid call rapid.%s at %s", callee.Name(), e.posStr(ins.Pos())))
-		return false
+		return callTerminate
 	}
 
 	var arg0, arg1 uint64
@@ -627,24 +616,24 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 	case rapidmodel.BoundMin, rapidmodel.BoundMax:
 		if len(ins.Call.Args) != 1 {
 			e.addUnknown(fmt.Sprintf("unexpected argument count for rapid.%s at %s", callee.Name(), e.posStr(ins.Pos())))
-			return false
+			return callTerminate
 		}
 		v, ok := e.evalConstBits(frame, ins.Call.Args[0])
 		if !ok {
 			e.addUnknown(fmt.Sprintf("non-constant bound in rapid.%s at %s (dynamic bounds unsupported in v0.1)", callee.Name(), e.posStr(ins.Pos())))
-			return false
+			return callTerminate
 		}
 		arg0 = v
 	case rapidmodel.BoundRange:
 		if len(ins.Call.Args) != 2 {
 			e.addUnknown(fmt.Sprintf("unexpected argument count for rapid.%s at %s", callee.Name(), e.posStr(ins.Pos())))
-			return false
+			return callTerminate
 		}
 		v0, ok0 := e.evalConstBits(frame, ins.Call.Args[0])
 		v1, ok1 := e.evalConstBits(frame, ins.Call.Args[1])
 		if !ok0 || !ok1 {
 			e.addUnknown(fmt.Sprintf("non-constant bounds in rapid.%s at %s (dynamic bounds unsupported in v0.1)", callee.Name(), e.posStr(ins.Pos())))
-			return false
+			return callTerminate
 		}
 		arg0, arg1 = v0, v1
 	}
@@ -653,10 +642,10 @@ func (e *Engine) execRapidCall(st *execState, ins *ssa.Call, callee *ssa.Functio
 	if err != nil {
 		// Invalid range causes rapid to panic at runtime.
 		e.reportFailure(st, err.Error(), ins.Pos())
-		return false
+		return callTerminate
 	}
 	frame.env[ins] = symVal{kind: valGenerator, gen: spec}
-	return true
+	return callContinue
 }
 
 func (e *Engine) execIf(st *execState, block *ssa.BasicBlock, ins *ssa.If) {
