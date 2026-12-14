@@ -127,6 +127,19 @@ func TestSubtestMakeCheck(t *testing.T) {
 		}
 	}))
 }
+
+func TestVacuousFilterIsUnknown(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		_ = rapid.Int().Filter(func(i int) bool { return false }).Draw(t, "i")
+	})
+}
+
+func TestVacuousSkipIsUnknown(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		_ = rapid.Int32().Draw(t, "x")
+		t.Skip("always skipped")
+	})
+}
 `
 	if err := os.WriteFile(filepath.Join(tmpDir, "v02_test.go"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
@@ -167,4 +180,6 @@ func TestSubtestMakeCheck(t *testing.T) {
 	assertOutcome("TestClosureCaptureMutatedIsUnknown", symexec.OutcomeUnknown)
 	assertOutcome("TestRapidFilterProven", symexec.OutcomeProven)
 	assertOutcome("TestSubtestMakeCheck/needle", symexec.OutcomeFail)
+	assertOutcome("TestVacuousFilterIsUnknown", symexec.OutcomeUnknown)
+	assertOutcome("TestVacuousSkipIsUnknown", symexec.OutcomeUnknown)
 }

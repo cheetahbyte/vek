@@ -21,7 +21,12 @@ const (
 	valBool valKind = iota
 	valInt
 	valStringConst
+	valSymString
+	valSlice
+	valArray
+	valSymElemPtr
 	valGenerator
+	valCustomGen
 	valRapidT
 	valTuple
 	valPtr
@@ -36,24 +41,32 @@ const (
 )
 
 type symVal struct {
-	kind       valKind
-	expr       smt.Expr
-	width      int
-	signed     bool
-	str        string
-	gen        rapidmodel.GenSpec
-	filters    []symVal // filter closures attached to a valGenerator
-	tuple      []symVal
-	addr       int
-	fieldPath  []int
-	structType *types.Struct
-	fields     []symVal
-	fn         *ssa.Function
-	bindings   []symVal
-	reason     string
-	varargs    []symVal
-	elemIdx    int
-	boxed      *symVal
+	kind        valKind
+	expr        smt.Expr
+	width       int
+	signed      bool
+	str         string
+	strLen      smt.Expr
+	strBytes    []smt.Expr
+	sliceLen    smt.Expr
+	sliceElems  []symVal
+	elemType    types.Type
+	symIdx      smt.Expr
+	gen         rapidmodel.GenSpec
+	sampleElems []symVal // concrete/symbolic elements for rapid.SampledFrom
+	filters     []symVal // filter closures attached to a valGenerator
+	customFn    *symVal  // closure for rapid.Custom
+	tuple       []symVal
+	addr        int
+	fieldPath   []int
+	structType  *types.Struct
+	fields      []symVal
+	fn          *ssa.Function
+	bindings    []symVal
+	reason      string
+	varargs     []symVal
+	elemIdx     int
+	boxed       *symVal
 }
 
 type callFrame struct {
@@ -91,11 +104,12 @@ func (f *callFrame) clone() *callFrame {
 }
 
 type execState struct {
-	frames   []*callFrame
-	draws    []rapidmodel.DrawEvent
-	mem      map[int]symVal
-	nextAddr int
-	steps    int
+	frames      []*callFrame
+	draws       []rapidmodel.DrawEvent
+	mem         map[int]symVal
+	nextAddr    int
+	steps       int
+	customDepth int
 }
 
 func (s *execState) clone() *execState {
@@ -113,11 +127,12 @@ func (s *execState) clone() *execState {
 		}
 	}
 	return &execState{
-		frames:   frames,
-		draws:    draws,
-		mem:      memCopy,
-		nextAddr: s.nextAddr,
-		steps:    s.steps,
+		frames:      frames,
+		draws:       draws,
+		mem:         memCopy,
+		nextAddr:    s.nextAddr,
+		steps:       s.steps,
+		customDepth: s.customDepth,
 	}
 }
 
@@ -134,6 +149,7 @@ type Engine struct {
 
 	ctx           context.Context
 	pathsExplored int
+	validPaths    int
 	foundFail     *Counterexample
 	unknowns      []string
 	bounded       []string
@@ -220,6 +236,9 @@ func Check(ctx context.Context, target loader.Target, cfg Config, replay ReplayF
 	case len(eng.bounded) > 0:
 		res.Outcome = OutcomeBounded
 		res.Details = eng.bounded
+	case eng.validPaths == 0:
+		res.Outcome = OutcomeUnknown
+		res.Details = []string{"vacuous property: no satisfiable non-skipped execution paths (all paths rejected by Filter/Skip)"}
 	default:
 		res.Outcome = OutcomeProven
 	}
@@ -396,6 +415,45 @@ func (e *Engine) runFrom(st *execState, block *ssa.BasicBlock, startIdx int) {
 			}
 			e.addUnknown(fmt.Sprintf("unsupported allocation (%s) at %s", ins.Type(), e.posStr(ins.Pos())))
 			return
+		case *ssa.Index:
+			base, ok := e.evalValue(frame, ins.X)
+			if !ok {
+				return
+			}
+			idxVal, ok := e.evalValue(frame, ins.Index)
+			if !ok || idxVal.kind != valInt {
+				e.addUnknown(fmt.Sprintf("unsupported index expression at %s", e.posStr(ins.Pos())))
+				return
+			}
+			if base.kind == valStringConst || base.kind == valSymString {
+				sLen, sBytes, ok := e.toSymString(base)
+				if !ok {
+					e.addUnknown(fmt.Sprintf("unsupported string index at %s", e.posStr(ins.Pos())))
+					return
+				}
+				idxExpr := smt.ConvertBV(idxVal.expr, e.intBits(), idxVal.signed)
+				if !e.checkIndexBounds(st, idxExpr, sLen, ins.Pos()) {
+					return
+				}
+				bExpr := e.selectByte(sBytes, idxExpr)
+				frame.env[ins] = symVal{kind: valInt, expr: bExpr, width: 8, signed: false}
+				continue
+			}
+			if base.kind == valArray || base.kind == valSlice {
+				idxExpr := smt.ConvertBV(idxVal.expr, e.intBits(), idxVal.signed)
+				if !e.checkIndexBounds(st, idxExpr, base.sliceLen, ins.Pos()) {
+					return
+				}
+				el, ok := e.selectSymVal(base.sliceElems, idxExpr)
+				if !ok {
+					e.addUnknown(fmt.Sprintf("unsupported array/slice index element at %s", e.posStr(ins.Pos())))
+					return
+				}
+				frame.env[ins] = el
+				continue
+			}
+			e.addUnknown(fmt.Sprintf("unsupported index on %s at %s", ins.X.Type(), e.posStr(ins.Pos())))
+			return
 		case *ssa.IndexAddr:
 			base, ok := e.evalValue(frame, ins.X)
 			if !ok {
@@ -412,8 +470,84 @@ func (e *Engine) runFrom(st *execState, block *ssa.BasicBlock, startIdx int) {
 					continue
 				}
 			}
+			idxVal, ok := e.evalValue(frame, ins.Index)
+			if !ok || idxVal.kind != valInt {
+				e.addUnknown(fmt.Sprintf("unsupported index address at %s", e.posStr(ins.Pos())))
+				return
+			}
+			idxExpr := smt.ConvertBV(idxVal.expr, e.intBits(), idxVal.signed)
+			if base.kind == valPtr {
+				arrVal, ok := st.readPtr(base)
+				if ok && (arrVal.kind == valArray || arrVal.kind == valSlice) {
+					if !e.checkIndexBounds(st, idxExpr, arrVal.sliceLen, ins.Pos()) {
+						return
+					}
+					if lit, isLit := idxExpr.(smt.BVLit); isLit {
+						ci := int(smt.SignExtendValue(lit.Value, e.intBits()))
+						newPath := make([]int, len(base.fieldPath)+1)
+						copy(newPath, base.fieldPath)
+						newPath[len(base.fieldPath)] = ci
+						frame.env[ins] = symVal{kind: valPtr, addr: base.addr, fieldPath: newPath}
+						continue
+					}
+					frame.env[ins] = symVal{kind: valSymElemPtr, sliceElems: arrVal.sliceElems, symIdx: idxExpr}
+					continue
+				}
+			}
+			if base.kind == valSlice {
+				if !e.checkIndexBounds(st, idxExpr, base.sliceLen, ins.Pos()) {
+					return
+				}
+				frame.env[ins] = symVal{kind: valSymElemPtr, sliceElems: base.sliceElems, symIdx: idxExpr}
+				continue
+			}
 			e.addUnknown(fmt.Sprintf("unsupported indexing at %s", e.posStr(ins.Pos())))
 			return
+		case *ssa.MakeSlice:
+			lenVal, ok := e.evalValue(frame, ins.Len)
+			if !ok || lenVal.kind != valInt {
+				e.addUnknown(fmt.Sprintf("unsupported MakeSlice length at %s", e.posStr(ins.Pos())))
+				return
+			}
+			slType, ok := ins.Type().Underlying().(*types.Slice)
+			if !ok {
+				e.addUnknown(fmt.Sprintf("unsupported MakeSlice type %s at %s", ins.Type(), e.posStr(ins.Pos())))
+				return
+			}
+			maxL := e.cfg.MaxSeqLen
+			lenExpr := smt.ConvertBV(lenVal.expr, e.intBits(), lenVal.signed)
+			if lit, isLit := lenExpr.(smt.BVLit); isLit {
+				n := int(smt.SignExtendValue(lit.Value, e.intBits()))
+				if n < 0 {
+					e.reportFailure(st, "runtime error: makeslice: len out of range", ins.Pos())
+					return
+				}
+				if n > 64 {
+					e.addBounded(fmt.Sprintf("MakeSlice length %d exceeds bound", n))
+					return
+				}
+				maxL = n
+			} else {
+				e.addBounded(fmt.Sprintf("symbolic MakeSlice length bounded to max %d", maxL))
+				if err := e.solver.Assert(smt.And(
+					smt.BVSGe(lenExpr, smt.NewSignedBVLit(0, e.intBits())),
+					smt.BVSLe(lenExpr, smt.NewSignedBVLit(int64(maxL), e.intBits())),
+				)); err != nil {
+					e.addUnknown(fmt.Sprintf("solver assert MakeSlice bound failed: %v", err))
+					return
+				}
+			}
+			elems := make([]symVal, maxL)
+			for i := range elems {
+				zv, ok := e.zeroValue(slType.Elem(), false)
+				if !ok {
+					e.addUnknown(fmt.Sprintf("unsupported MakeSlice element type %s at %s", slType.Elem(), e.posStr(ins.Pos())))
+					return
+				}
+				elems[i] = zv
+			}
+			frame.env[ins] = symVal{kind: valSlice, sliceLen: lenExpr, sliceElems: elems, elemType: slType.Elem()}
+			continue
 		case *ssa.MakeInterface:
 			inner, ok := e.evalValue(frame, ins.X)
 			if !ok {
@@ -457,8 +591,10 @@ func (e *Engine) runFrom(st *execState, block *ssa.BasicBlock, startIdx int) {
 				}
 				continue
 			}
-			e.addUnknown(fmt.Sprintf("unsupported slice operation at %s", e.posStr(ins.Pos())))
-			return
+			if !e.execSlice(st, ins, base) {
+				return
+			}
+			continue
 
 		case *ssa.If:
 			e.execIf(st, block, ins)
@@ -492,6 +628,7 @@ func (e *Engine) runFrom(st *execState, block *ssa.BasicBlock, startIdx int) {
 
 			if len(st.frames) == 1 {
 				e.pathsExplored++
+				e.validPaths++
 				return
 			}
 
@@ -545,6 +682,11 @@ func (e *Engine) execCall(st *execState, block *ssa.BasicBlock, instrIdx int, in
 		return callTerminate
 	}
 
+	// Handle Go built-ins (len, cap, append).
+	if b, ok := ins.Call.Value.(*ssa.Builtin); ok {
+		return e.execBuiltin(st, ins, b)
+	}
+
 	callee := ins.Call.StaticCallee()
 	var freeBindings []symVal
 
@@ -565,6 +707,11 @@ func (e *Engine) execCall(st *execState, block *ssa.BasicBlock, instrIdx int, in
 	// 1. Handle pgregory.net/rapid calls inline.
 	if rapidmodel.IsRapidPkg(callee) {
 		return e.execRapidCall(st, block, instrIdx, ins, callee)
+	}
+
+	// 1b. Handle modeled Go standard library packages (strings).
+	if callee.Pkg != nil && callee.Pkg.Pkg != nil && callee.Pkg.Pkg.Path() == "strings" {
+		return e.execStringsPkg(st, ins, callee)
 	}
 
 	// 2. Direct call to a pure helper function or closure whose SSA body is available.
@@ -647,6 +794,37 @@ func (e *Engine) execRapidCall(st *execState, block *ssa.BasicBlock, instrIdx in
 		if !ok {
 			return callTerminate
 		}
+		// rapid.Custom(fn).Draw(t, label): execute fn(t) symbolically directly.
+		if genVal.kind == valCustomGen && genVal.customFn != nil && genVal.customFn.fn != nil && genVal.customFn.fn.Blocks != nil {
+			cf := genVal.customFn
+			if len(st.frames) >= e.cfg.MaxCallDepth {
+				e.addBounded(fmt.Sprintf("call depth bound exceeded (%d) in rapid.Custom", e.cfg.MaxCallDepth))
+				return callTerminate
+			}
+			calleeFrame := &callFrame{
+				fn:          cf.fn,
+				env:         make(map[ssa.Value]symVal, len(cf.fn.Params)+len(cf.fn.FreeVars)),
+				blockVisits: make(map[*ssa.BasicBlock]int),
+				onReturn: func(st *execState, ret symVal) {
+					st.customDepth--
+					caller := st.top()
+					caller.env[ins] = ret
+					e.runFrom(st, block, instrIdx+1)
+				},
+			}
+			if len(cf.fn.Params) == 1 {
+				calleeFrame.env[cf.fn.Params[0]] = symVal{kind: valRapidT}
+			}
+			for i, fv := range cf.fn.FreeVars {
+				if i < len(cf.bindings) {
+					calleeFrame.env[fv] = cf.bindings[i]
+				}
+			}
+			st.customDepth++
+			st.frames = append(st.frames, calleeFrame)
+			e.enterBlock(st, cf.fn.Blocks[0], -1)
+			return callTerminate
+		}
 		if genVal.kind != valGenerator {
 			e.addUnknown(fmt.Sprintf("unsupported generator passed to Draw at %s", e.posStr(ins.Pos())))
 			return callTerminate
@@ -667,6 +845,16 @@ func (e *Engine) execRapidCall(st *execState, block *ssa.BasicBlock, instrIdx in
 		id := e.nextVarID
 		varName := fmt.Sprintf("draw_%d", id)
 		spec := genVal.gen
+
+		// Handle GenString, GenSlice, and GenSampledFrom draws.
+		switch spec.Kind {
+		case rapidmodel.GenString:
+			return e.execDrawString(st, block, instrIdx, ins, genVal, label, id)
+		case rapidmodel.GenSlice:
+			return e.execDrawSlice(st, block, instrIdx, ins, genVal, label, id)
+		case rapidmodel.GenSampledFrom:
+			return e.execDrawSampledFrom(st, block, instrIdx, ins, genVal, label, id)
+		}
 
 		var smtVar smt.Var
 		if spec.Kind == rapidmodel.GenBool {
@@ -757,12 +945,13 @@ func (e *Engine) execRapidCall(st *execState, block *ssa.BasicBlock, instrIdx in
 
 		frame.env[ins] = drawnVal
 		st.draws = append(st.draws, rapidmodel.DrawEvent{
-			Index:      len(st.draws),
-			Label:      label,
-			VarName:    varName,
-			MinVarName: minVarName,
-			MaxVarName: maxVarName,
-			Spec:       spec,
+			Index:         len(st.draws),
+			Label:         label,
+			VarName:       varName,
+			MinVarName:    minVarName,
+			MaxVarName:    maxVarName,
+			HiddenFromLog: st.customDepth > 0,
+			Spec:          spec,
 		})
 
 		if len(genVal.filters) > 0 {
@@ -790,7 +979,128 @@ func (e *Engine) execRapidCall(st *execState, block *ssa.BasicBlock, instrIdx in
 		}
 	}
 
-	// 4. Supported rapid.* generator constructors (constant OR dependent symbolic bounds).
+	// 4. Non-integer rapid.* constructors: String, StringN, SampledFrom, SliceOf, SliceOfN, Custom.
+	baseName := callee.Name()
+	if idx := strings.IndexByte(baseName, '['); idx >= 0 {
+		baseName = baseName[:idx]
+	}
+	switch baseName {
+	case "String":
+		frame.env[ins] = symVal{
+			kind: valGenerator,
+			gen: rapidmodel.GenSpec{
+				Kind: rapidmodel.GenString, TypeName: "string", MinLen: 0, MaxLen: -1,
+			},
+		}
+		return callContinue
+	case "StringN":
+		if len(ins.Call.Args) != 3 {
+			e.addUnknown(fmt.Sprintf("unexpected rapid.StringN arity at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		minR, ok1 := e.evalConstInt(ins.Call.Args[0])
+		maxR, ok2 := e.evalConstInt(ins.Call.Args[1])
+		maxB, ok3 := e.evalConstInt(ins.Call.Args[2])
+		if !ok1 || !ok2 || !ok3 {
+			e.addUnknown(fmt.Sprintf("non-constant bounds in rapid.StringN at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		minL := int(minR)
+		if minL < 0 {
+			minL = 0
+		}
+		maxL := int(maxR)
+		if maxB >= 0 && (maxL < 0 || int(maxB) < maxL) {
+			maxL = int(maxB)
+		}
+		frame.env[ins] = symVal{
+			kind: valGenerator,
+			gen: rapidmodel.GenSpec{
+				Kind: rapidmodel.GenString, TypeName: "string", MinLen: minL, MaxLen: maxL,
+			},
+		}
+		return callContinue
+	case "SampledFrom":
+		if len(ins.Call.Args) != 1 {
+			e.addUnknown(fmt.Sprintf("unexpected rapid.SampledFrom arity at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		slVal, ok := e.evalValue(frame, ins.Call.Args[0])
+		if !ok || (slVal.kind != valSlice && slVal.kind != valArray) {
+			e.addUnknown(fmt.Sprintf("unsupported slice passed to rapid.SampledFrom at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		lenLit, isConstLen := slVal.sliceLen.(smt.BVLit)
+		if !isConstLen {
+			e.addUnknown(fmt.Sprintf("symbolic slice length in rapid.SampledFrom at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		n := int(smt.SignExtendValue(lenLit.Value, e.intBits()))
+		if n <= 0 {
+			e.reportFailure(st, "empty slice passed to SampledFrom", ins.Pos())
+			return callTerminate
+		}
+		elems := slVal.sliceElems[:n]
+		frame.env[ins] = symVal{
+			kind:        valGenerator,
+			sampleElems: elems,
+			gen: rapidmodel.GenSpec{
+				Kind:       rapidmodel.GenSampledFrom,
+				SampleSize: n,
+			},
+		}
+		return callContinue
+	case "SliceOf", "SliceOfN":
+		if (baseName == "SliceOf" && len(ins.Call.Args) != 1) || (baseName == "SliceOfN" && len(ins.Call.Args) != 3) {
+			e.addUnknown(fmt.Sprintf("unexpected rapid.%s arity at %s", baseName, e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		elemGen, ok := e.evalValue(frame, ins.Call.Args[0])
+		if !ok || elemGen.kind != valGenerator {
+			e.addUnknown(fmt.Sprintf("unsupported element generator in rapid.%s at %s", baseName, e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		minL, maxL := 0, -1
+		if baseName == "SliceOfN" {
+			mn, ok1 := e.evalConstInt(ins.Call.Args[1])
+			mx, ok2 := e.evalConstInt(ins.Call.Args[2])
+			if !ok1 || !ok2 {
+				e.addUnknown(fmt.Sprintf("non-constant bounds in rapid.SliceOfN at %s", e.posStr(ins.Pos())))
+				return callTerminate
+			}
+			if mn > 0 {
+				minL = int(mn)
+			}
+			maxL = int(mx)
+		}
+		elemSpecCopy := elemGen.gen
+		frame.env[ins] = symVal{
+			kind: valGenerator,
+			gen: rapidmodel.GenSpec{
+				Kind:     rapidmodel.GenSlice,
+				TypeName: elemSpecCopy.TypeName,
+				MinLen:   minL,
+				MaxLen:   maxL,
+				ElemSpec: &elemSpecCopy,
+			},
+		}
+		return callContinue
+	case "Custom":
+		if len(ins.Call.Args) != 1 {
+			e.addUnknown(fmt.Sprintf("unexpected rapid.Custom arity at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		fnVal, ok := e.evalValue(frame, ins.Call.Args[0])
+		if !ok || fnVal.kind != valClosure || fnVal.fn == nil || fnVal.fn.Blocks == nil {
+			e.addUnknown(fmt.Sprintf("unsupported generator function in rapid.Custom at %s", e.posStr(ins.Pos())))
+			return callTerminate
+		}
+		cp := fnVal
+		frame.env[ins] = symVal{kind: valCustomGen, customFn: &cp}
+		return callContinue
+	}
+
+	// 5. Supported rapid.* integer/bool generator constructors (constant OR dependent symbolic bounds).
 	info, ok := rapidmodel.LookupConstructor(callee.Name(), e.target.Sizes)
 	if !ok {
 		e.addUnknown(fmt.Sprintf("unsupported rapid call rapid.%s at %s", callee.Name(), e.posStr(ins.Pos())))
@@ -1067,10 +1377,30 @@ func (e *Engine) reportFailure(st *execState, reason string, pos token.Pos) {
 	}
 
 	var vars []smt.Var
+	intW := e.intBits()
 	for _, d := range st.draws {
-		if d.Spec.Kind == rapidmodel.GenBool {
+		switch d.Spec.Kind {
+		case rapidmodel.GenBool:
 			vars = append(vars, smt.Var{Name: d.VarName, Sort_: smt.BoolSort})
-		} else {
+		case rapidmodel.GenString:
+			vars = append(vars, smt.Var{Name: d.LenVarName, Sort_: smt.BVSort(intW)})
+			for _, ev := range d.ElemVars {
+				vars = append(vars, smt.Var{Name: ev, Sort_: smt.BVSort(8)})
+			}
+		case rapidmodel.GenSampledFrom:
+			vars = append(vars, smt.Var{Name: d.VarName, Sort_: smt.BVSort(intW)})
+		case rapidmodel.GenSlice:
+			vars = append(vars, smt.Var{Name: d.LenVarName, Sort_: smt.BVSort(intW)})
+			if d.Spec.ElemSpec != nil {
+				for _, ev := range d.ElemVars {
+					if d.Spec.ElemSpec.Kind == rapidmodel.GenBool {
+						vars = append(vars, smt.Var{Name: ev, Sort_: smt.BoolSort})
+					} else {
+						vars = append(vars, smt.Var{Name: ev, Sort_: smt.BVSort(d.Spec.ElemSpec.BitWidth)})
+					}
+				}
+			}
+		default:
 			bvSort := smt.BVSort(d.Spec.BitWidth)
 			vars = append(vars, smt.Var{Name: d.VarName, Sort_: bvSort})
 			if d.MinVarName != "" {
@@ -1091,22 +1421,79 @@ func (e *Engine) reportFailure(st *execState, reason string, pos token.Pos) {
 	draws := make([]ConcreteDraw, len(st.draws))
 	for i, d := range st.draws {
 		spec := d.Spec
-		if spec.HasSymbolicBounds {
-			if spec.Signed {
-				spec.SMin = vals[d.MinVarName].Signed()
-				spec.SMax = vals[d.MaxVarName].Signed()
-			} else {
-				spec.UMin = vals[d.MinVarName].Uint64
-				spec.UMax = vals[d.MaxVarName].Uint64
+		switch spec.Kind {
+		case rapidmodel.GenString:
+			n := int(vals[d.LenVarName].Signed())
+			if n < 0 {
+				n = 0
 			}
-			spec.HasSymbolicBounds = false
+			if n > len(d.ElemVars) {
+				n = len(d.ElemVars)
+			}
+			buf := make([]byte, n)
+			for j := 0; j < n; j++ {
+				buf[j] = byte(vals[d.ElemVars[j]].Uint64)
+			}
+			draws[i] = ConcreteDraw{
+				Index:  d.Index,
+				Label:  d.Label,
+				Spec:   spec,
+				StrVal: string(buf),
+			}
+		case rapidmodel.GenSampledFrom:
+			idx := int(vals[d.VarName].Signed())
+			sampleStr := ""
+			if idx >= 0 && idx < len(d.ElemVars) {
+				sampleStr = d.ElemVars[idx]
+			}
+			draws[i] = ConcreteDraw{
+				Index:       d.Index,
+				Label:       d.Label,
+				Spec:        spec,
+				SampleIndex: idx,
+				SampleStr:   sampleStr,
+			}
+		case rapidmodel.GenSlice:
+			n := int(vals[d.LenVarName].Signed())
+			if n < 0 {
+				n = 0
+			}
+			if n > len(d.ElemVars) {
+				n = len(d.ElemVars)
+			}
+			elDraws := make([]ConcreteDraw, n)
+			for j := 0; j < n; j++ {
+				elDraws[j] = ConcreteDraw{
+					Index: j,
+					Spec:  *spec.ElemSpec,
+					Value: vals[d.ElemVars[j]],
+				}
+			}
+			draws[i] = ConcreteDraw{
+				Index:     d.Index,
+				Label:     d.Label,
+				Spec:      spec,
+				SliceVals: elDraws,
+			}
+		default:
+			if spec.HasSymbolicBounds {
+				if spec.Signed {
+					spec.SMin = vals[d.MinVarName].Signed()
+					spec.SMax = vals[d.MaxVarName].Signed()
+				} else {
+					spec.UMin = vals[d.MinVarName].Uint64
+					spec.UMax = vals[d.MaxVarName].Uint64
+				}
+				spec.HasSymbolicBounds = false
+			}
+			draws[i] = ConcreteDraw{
+				Index: d.Index,
+				Label: d.Label,
+				Spec:  spec,
+				Value: vals[d.VarName],
+			}
 		}
-		draws[i] = ConcreteDraw{
-			Index: d.Index,
-			Label: d.Label,
-			Spec:  spec,
-			Value: vals[d.VarName],
-		}
+		draws[i].HiddenFromLog = d.HiddenFromLog
 	}
 
 	cand := Counterexample{

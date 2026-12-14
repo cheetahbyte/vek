@@ -3,6 +3,7 @@ package symexec
 import (
 	"fmt"
 	"go/token"
+	"go/types"
 
 	"github.com/cheetahbyte/vek/internal/smt"
 	"golang.org/x/tools/go/ssa"
@@ -43,6 +44,26 @@ func (e *Engine) execBinOp(st *execState, ins *ssa.BinOp) bool {
 		}
 		frame.env[ins] = symVal{kind: valBool, expr: eqExpr}
 		return true
+	}
+
+	// String equality, inequality, and concatenation.
+	if (lhs.kind == valStringConst || lhs.kind == valSymString) && (rhs.kind == valStringConst || rhs.kind == valSymString) {
+		aLen, aBytes, okA := e.toSymString(lhs)
+		bLen, bBytes, okB := e.toSymString(rhs)
+		if okA && okB {
+			switch ins.Op {
+			case token.EQL:
+				frame.env[ins] = symVal{kind: valBool, expr: e.stringEq(aLen, aBytes, bLen, bBytes)}
+				return true
+			case token.NEQ:
+				frame.env[ins] = symVal{kind: valBool, expr: smt.Not(e.stringEq(aLen, aBytes, bLen, bBytes))}
+				return true
+			case token.ADD:
+				cLen, cBytes := e.stringConcat(aLen, aBytes, bLen, bBytes)
+				frame.env[ins] = symVal{kind: valSymString, strLen: cLen, strBytes: cBytes}
+				return true
+			}
+		}
 	}
 
 	// Boolean equality / inequality.
@@ -289,6 +310,15 @@ func (e *Engine) execUnOp(st *execState, ins *ssa.UnOp) bool {
 			e.reportFailure(st, "runtime error: invalid memory address or nil pointer dereference", ins.Pos())
 			return false
 		}
+		if x.kind == valSymElemPtr {
+			val, ok := e.selectSymVal(x.sliceElems, x.symIdx)
+			if !ok {
+				e.addUnknown(fmt.Sprintf("unsupported symbolic slice element read at %s", e.posStr(ins.Pos())))
+				return false
+			}
+			frame.env[ins] = val
+			return true
+		}
 		if x.kind != valPtr {
 			e.addUnknown(fmt.Sprintf("unsupported pointer deref on %s at %s", ins.X.Type(), e.posStr(ins.Pos())))
 			return false
@@ -361,6 +391,37 @@ func (e *Engine) execConvert(st *execState, ins *ssa.Convert) bool {
 	src, ok := e.evalValue(frame, ins.X)
 	if !ok {
 		return false
+	}
+	// string -> []byte
+	if (src.kind == valStringConst || src.kind == valSymString) {
+		if sl, isSlice := ins.Type().Underlying().(*types.Slice); isSlice {
+			if b, isBasic := sl.Elem().Underlying().(*types.Basic); isBasic && b.Kind() == types.Uint8 {
+				sLen, sBytes, ok := e.toSymString(src)
+				if ok {
+					elems := make([]symVal, len(sBytes))
+					for i, be := range sBytes {
+						elems[i] = symVal{kind: valInt, expr: be, width: 8, signed: false}
+					}
+					frame.env[ins] = symVal{kind: valSlice, sliceLen: sLen, sliceElems: elems, elemType: sl.Elem()}
+					return true
+				}
+			}
+		}
+	}
+	// []byte -> string
+	if src.kind == valSlice {
+		if b, isBasic := ins.Type().Underlying().(*types.Basic); isBasic && b.Kind() == types.String {
+			bs := make([]smt.Expr, len(src.sliceElems))
+			for i, el := range src.sliceElems {
+				if el.kind != valInt || el.width != 8 {
+					e.addUnknown(fmt.Sprintf("unsupported []byte -> string conversion at %s", e.posStr(ins.Pos())))
+					return false
+				}
+				bs[i] = el.expr
+			}
+			frame.env[ins] = symVal{kind: valSymString, strLen: src.sliceLen, strBytes: bs}
+			return true
+		}
 	}
 	dstWidth, dstSigned, isInt := e.intTypeInfo(ins.Type())
 	if !isInt || src.kind != valInt {

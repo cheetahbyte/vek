@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/bits"
 	"strings"
+	"unicode"
 
 	"github.com/cheetahbyte/vek/internal/rapidmodel"
 	"github.com/cheetahbyte/vek/internal/symexec"
@@ -63,9 +64,117 @@ func encodeDraw(d symexec.ConcreteDraw) ([]uint64, error) {
 		}
 		return encodeIntRangeBiased(d.Spec.SMin, d.Spec.SMax, target)
 
+	case rapidmodel.GenString:
+		return encodeRapidString(d.StrVal)
+
+	case rapidmodel.GenSlice:
+		return encodeRapidSlice(d.SliceVals)
+
+	case rapidmodel.GenSampledFrom:
+		if d.Spec.SampleSize <= 0 || d.SampleIndex < 0 || d.SampleIndex >= d.Spec.SampleSize {
+			return nil, fmt.Errorf("sample index %d out of range [0, %d)", d.SampleIndex, d.Spec.SampleSize)
+		}
+		return encodeUintNBiased(uint64(d.Spec.SampleSize-1), uint64(d.SampleIndex))
+
 	default:
 		return nil, fmt.Errorf("unsupported generator kind %v", d.Spec.Kind)
 	}
+}
+
+// Rapid's defaultRunes and defaultTables from pgregory.net/rapid/strings.go.
+var rapidDefaultRunes = []rune{
+	'A', 'a', '?',
+	'~', '!', '@', '#', '$', '%', '^', '&', '*', '_', '-', '+', '=',
+	'.', ',', ':', ';',
+	' ', '\t', '\r', '\n',
+	'/', '\\', '|',
+	'(', '[', '{', '<',
+	'\'', '"', '`',
+	'\x00', '\x0B', '\x1B', '\x7F',
+	'\uFEFF', '\uFFFD', '\u202E',
+	'Ⱥ',
+}
+
+var rapidDefaultTables = []*unicode.RangeTable{
+	unicode.Lu, unicode.Ll, unicode.Lt, unicode.Lm, unicode.Lo,
+	unicode.Nd, unicode.Nl, unicode.No, unicode.P, unicode.Sm,
+	unicode.Sc, unicode.Sk, unicode.So, unicode.Mn, unicode.Me,
+	unicode.Mc, unicode.Z, unicode.Cc, unicode.Cf, unicode.Co,
+}
+
+func encodeRapidString(s string) ([]uint64, error) {
+	const max53 = (uint64(1) << 53) - 1
+	var words []uint64
+	for _, r := range s {
+		words = append(words, max53) // repeat.more -> continue
+		rw, err := encodeDefaultRune(r)
+		if err != nil {
+			return nil, fmt.Errorf("encode rune %q: %w", r, err)
+		}
+		words = append(words, rw...)
+	}
+	words = append(words, 0) // repeat.more -> stop
+	return words, nil
+}
+
+func encodeDefaultRune(r rune) ([]uint64, error) {
+	// 1. Check rapidDefaultRunes (die roll index 0..19 maps to table 0 = defaultRunes).
+	for idx, dr := range rapidDefaultRunes {
+		if dr == r {
+			idxWords, err := encodeUintNBiased(uint64(len(rapidDefaultRunes)-1), uint64(idx))
+			if err != nil {
+				return nil, err
+			}
+			return append([]uint64{0}, idxWords...), nil
+		}
+	}
+	// 2. Check rapidDefaultTables (die roll index 20 + tIdx maps to defaultTables[tIdx]).
+	for tIdx, rt := range rapidDefaultTables {
+		if !unicode.Is(rt, r) {
+			continue
+		}
+		expanded := expandRangeTable(rt)
+		for idx, er := range expanded {
+			if er == r {
+				idxWords, err := encodeUintNBiased(uint64(len(expanded)-1), uint64(idx))
+				if err != nil {
+					return nil, err
+				}
+				return append([]uint64{uint64(len(rapidDefaultTables) + tIdx)}, idxWords...), nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("rune %U not found in rapid default rune tables", r)
+}
+
+func expandRangeTable(rt *unicode.RangeTable) []rune {
+	var out []rune
+	for _, r16 := range rt.R16 {
+		for c := uint32(r16.Lo); c <= uint32(r16.Hi); c += uint32(r16.Stride) {
+			out = append(out, rune(c))
+		}
+	}
+	for _, r32 := range rt.R32 {
+		for c := r32.Lo; c <= r32.Hi; c += r32.Stride {
+			out = append(out, rune(c))
+		}
+	}
+	return out
+}
+
+func encodeRapidSlice(elems []symexec.ConcreteDraw) ([]uint64, error) {
+	const max53 = (uint64(1) << 53) - 1
+	var words []uint64
+	for _, el := range elems {
+		words = append(words, max53) // repeat.more -> continue
+		ew, err := encodeDraw(el)
+		if err != nil {
+			return nil, err
+		}
+		words = append(words, ew...)
+	}
+	words = append(words, 0) // repeat.more -> stop
+	return words, nil
 }
 
 func encodeIntRangeBiased(minVal, maxVal, target int64) ([]uint64, error) {

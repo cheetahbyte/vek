@@ -19,6 +19,9 @@ const (
 	GenBool GenKind = iota
 	GenSignedInt
 	GenUnsignedInt
+	GenString
+	GenSlice
+	GenSampledFrom
 )
 
 // GenSpec describes a supported Rapid generator and its domain bounds.
@@ -40,16 +43,25 @@ type GenSpec struct {
 	HasSymbolicBounds bool
 	MinExpr           smt.Expr
 	MaxExpr           smt.Expr
+
+	// For GenString / GenSlice / GenSampledFrom:
+	MinLen     int      // -1 if unspecified
+	MaxLen     int      // -1 if unspecified
+	ElemSpec   *GenSpec // element generator for GenSlice
+	SampleSize int      // slice length for GenSampledFrom
 }
 
 // DrawEvent records a single symbolic draw in exact execution order.
 type DrawEvent struct {
-	Index      int     // 0-based draw order
-	Label      string  // rapid label argument
-	VarName    string  // SMT variable name for drawn value
-	MinVarName string  // optional SMT variable name for symbolic min bound
-	MaxVarName string  // optional SMT variable name for symbolic max bound
-	Spec       GenSpec // generator specification & domain bounds
+	Index      int      // 0-based draw order
+	Label      string   // rapid label argument
+	VarName    string   // SMT variable name for scalar/index drawn value
+	MinVarName string   // optional SMT variable name for symbolic min bound
+	MaxVarName string   // optional SMT variable name for symbolic max bound
+	LenVarName    string   // optional SMT variable name for GenString/GenSlice length
+	ElemVars      []string // optional SMT variable names for GenString bytes or GenSlice elements
+	HiddenFromLog bool     // true for inner draws inside rapid.Custom (encoded in bitstream, not logged by rapid)
+	Spec          GenSpec  // generator specification & domain bounds
 }
 
 // IsRapidPkg reports whether fn belongs to pgregory.net/rapid.

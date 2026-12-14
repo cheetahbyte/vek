@@ -9,7 +9,9 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// cloneSymVal performs a deep copy of mutable containers inside a symVal (structs, varargs).
+var intBasicType = types.Typ[types.Int]
+
+// cloneSymVal performs a deep copy of mutable containers inside a symVal (structs, arrays, slices, varargs).
 func cloneSymVal(v symVal) symVal {
 	switch v.kind {
 	case valStruct:
@@ -18,6 +20,16 @@ func cloneSymVal(v symVal) symVal {
 			fields[i] = cloneSymVal(f)
 		}
 		v.fields = fields
+	case valArray, valSlice:
+		elems := make([]symVal, len(v.sliceElems))
+		for i, el := range v.sliceElems {
+			elems[i] = cloneSymVal(el)
+		}
+		v.sliceElems = elems
+	case valSymString:
+		bs := make([]smt.Expr, len(v.strBytes))
+		copy(bs, v.strBytes)
+		v.strBytes = bs
 	case valVarargsArray, valVarargsSlice:
 		arr := make([]symVal, len(v.varargs))
 		copy(arr, v.varargs)
@@ -59,7 +71,7 @@ func (st *execState) allocCell(val symVal) symVal {
 	return symVal{kind: valPtr, addr: addr}
 }
 
-// readPtr reads the value at ptr (following nested struct fieldPath if any).
+// readPtr reads the value at ptr (following nested struct fieldPath / array index if any).
 func (st *execState) readPtr(ptr symVal) (symVal, bool) {
 	root, ok := st.mem[ptr.addr]
 	if !ok {
@@ -67,15 +79,25 @@ func (st *execState) readPtr(ptr symVal) (symVal, bool) {
 	}
 	cur := root
 	for _, idx := range ptr.fieldPath {
-		if cur.kind != valStruct || idx < 0 || idx >= len(cur.fields) {
+		switch cur.kind {
+		case valStruct:
+			if idx < 0 || idx >= len(cur.fields) {
+				return symVal{}, false
+			}
+			cur = cur.fields[idx]
+		case valArray, valSlice:
+			if idx < 0 || idx >= len(cur.sliceElems) {
+				return symVal{}, false
+			}
+			cur = cur.sliceElems[idx]
+		default:
 			return symVal{}, false
 		}
-		cur = cur.fields[idx]
 	}
 	return cur, true
 }
 
-// writePtr writes val to ptr (updating nested struct fieldPath if any).
+// writePtr writes val to ptr (updating nested struct fieldPath / array index if any).
 func (st *execState) writePtr(ptr symVal, val symVal) bool {
 	if len(ptr.fieldPath) == 0 {
 		st.mem[ptr.addr] = val
@@ -85,7 +107,7 @@ func (st *execState) writePtr(ptr symVal, val symVal) bool {
 	if !ok {
 		return false
 	}
-	updated, ok := setStructField(root, ptr.fieldPath, val)
+	updated, ok := setNestedElement(root, ptr.fieldPath, val)
 	if !ok {
 		return false
 	}
@@ -93,27 +115,46 @@ func (st *execState) writePtr(ptr symVal, val symVal) bool {
 	return true
 }
 
-func setStructField(cur symVal, path []int, val symVal) (symVal, bool) {
-	if cur.kind != valStruct {
-		return symVal{}, false
-	}
+func setNestedElement(cur symVal, path []int, val symVal) (symVal, bool) {
 	idx := path[0]
-	if idx < 0 || idx >= len(cur.fields) {
-		return symVal{}, false
-	}
-	fields := make([]symVal, len(cur.fields))
-	copy(fields, cur.fields)
-	if len(path) == 1 {
-		fields[idx] = val
-	} else {
-		sub, ok := setStructField(fields[idx], path[1:], val)
-		if !ok {
+	switch cur.kind {
+	case valStruct:
+		if idx < 0 || idx >= len(cur.fields) {
 			return symVal{}, false
 		}
-		fields[idx] = sub
+		fields := make([]symVal, len(cur.fields))
+		copy(fields, cur.fields)
+		if len(path) == 1 {
+			fields[idx] = val
+		} else {
+			sub, ok := setNestedElement(fields[idx], path[1:], val)
+			if !ok {
+				return symVal{}, false
+			}
+			fields[idx] = sub
+		}
+		cur.fields = fields
+		return cur, true
+	case valArray, valSlice:
+		if idx < 0 || idx >= len(cur.sliceElems) {
+			return symVal{}, false
+		}
+		elems := make([]symVal, len(cur.sliceElems))
+		copy(elems, cur.sliceElems)
+		if len(path) == 1 {
+			elems[idx] = val
+		} else {
+			sub, ok := setNestedElement(elems[idx], path[1:], val)
+			if !ok {
+				return symVal{}, false
+			}
+			elems[idx] = sub
+		}
+		cur.sliceElems = elems
+		return cur, true
+	default:
+		return symVal{}, false
 	}
-	cur.fields = fields
-	return cur, true
 }
 
 // zeroValue constructs the exact Go zero value for supported types (bool, ints, structs, pointers).
@@ -124,6 +165,9 @@ func (e *Engine) zeroValue(t types.Type, allowUnsupportedField bool) (symVal, bo
 	if basic, ok := u.(*types.Basic); ok {
 		if basic.Kind() == types.Bool {
 			return symVal{kind: valBool, expr: smt.BoolLit(false)}, true
+		}
+		if basic.Kind() == types.String {
+			return symVal{kind: valStringConst, str: ""}, true
 		}
 		if w, signed, isInt := e.intTypeInfo(t); isInt {
 			return symVal{
@@ -136,6 +180,30 @@ func (e *Engine) zeroValue(t types.Type, allowUnsupportedField bool) (symVal, bo
 	}
 	if _, ok := u.(*types.Pointer); ok {
 		return symVal{kind: valNilPtr}, true
+	}
+	if sl, ok := u.(*types.Slice); ok {
+		return symVal{
+			kind:       valSlice,
+			sliceLen:   smt.NewSignedBVLit(0, e.intBits()),
+			sliceElems: nil,
+			elemType:   sl.Elem(),
+		}, true
+	}
+	if arr, ok := u.(*types.Array); ok && arr.Len() <= 64 {
+		elems := make([]symVal, arr.Len())
+		for i := range elems {
+			ev, ok := e.zeroValue(arr.Elem(), allowUnsupportedField)
+			if !ok {
+				return symVal{}, false
+			}
+			elems[i] = ev
+		}
+		return symVal{
+			kind:       valArray,
+			sliceLen:   smt.NewSignedBVLit(arr.Len(), e.intBits()),
+			sliceElems: elems,
+			elemType:   arr.Elem(),
+		}, true
 	}
 	if st, ok := u.(*types.Struct); ok {
 		fields := make([]symVal, st.NumFields())

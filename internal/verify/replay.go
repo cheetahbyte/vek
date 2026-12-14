@@ -101,14 +101,27 @@ func verifyReplayOutput(output, tmpPath string, cand symexec.Counterexample) (bo
 	failedSection := output[idx+len(marker):]
 
 	// Extract all "[rapid] draw <label>: <val>" entries in exact execution order.
-	actualDraws := extractRapidDraws(failedSection)
-	if len(actualDraws) != len(cand.Draws) {
-		return false, fmt.Sprintf("replayed draw count mismatch: got %d draws (%v), expected %d", len(actualDraws), actualDraws, len(cand.Draws)), nil
+	// Note: inner draws inside rapid.Custom() are encoded in the bitstream but not logged by rapid.
+	var visibleDraws []symexec.ConcreteDraw
+	hasHidden := false
+	for _, d := range cand.Draws {
+		if d.HiddenFromLog {
+			hasHidden = true
+			continue
+		}
+		visibleDraws = append(visibleDraws, d)
 	}
-	for i, d := range cand.Draws {
-		expected := fmt.Sprintf("%s: %s", d.Label, formatRapidGoSyntax(d))
-		if actualDraws[i] != expected {
-			return false, fmt.Sprintf("replayed draw #%d mismatch: got %q, expected %q", i, actualDraws[i], expected), nil
+
+	actualDraws := extractRapidDraws(failedSection)
+	if !hasHidden {
+		if len(actualDraws) != len(visibleDraws) {
+			return false, fmt.Sprintf("replayed draw count mismatch: got %d draws (%v), expected %d", len(actualDraws), actualDraws, len(visibleDraws)), nil
+		}
+		for i, d := range visibleDraws {
+			expected := fmt.Sprintf("%s: %s", d.Label, formatRapidGoSyntax(d))
+			if actualDraws[i] != expected {
+				return false, fmt.Sprintf("replayed draw #%d mismatch: got %q, expected %q", i, actualDraws[i], expected), nil
+			}
 		}
 	}
 
@@ -171,6 +184,19 @@ func formatRapidGoSyntax(d symexec.ConcreteDraw) string {
 		return fmt.Sprintf("%d", d.Value.Signed())
 	case rapidmodel.GenUnsignedInt:
 		return fmt.Sprintf("0x%x", d.Value.Uint64)
+	case rapidmodel.GenString:
+		return fmt.Sprintf("%q", d.StrVal)
+	case rapidmodel.GenSampledFrom:
+		if d.SampleStr != "" {
+			return d.SampleStr
+		}
+		return fmt.Sprintf("%d", d.SampleIndex)
+	case rapidmodel.GenSlice:
+		parts := make([]string, len(d.SliceVals))
+		for i, el := range d.SliceVals {
+			parts[i] = formatRapidGoSyntax(el)
+		}
+		return fmt.Sprintf("[]%s{%s}", d.Spec.TypeName, strings.Join(parts, ", "))
 	default:
 		return d.FormatValue()
 	}

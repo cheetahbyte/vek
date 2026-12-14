@@ -124,9 +124,9 @@ func TestBoundedLoop(t *testing.T) {
 
 func TestUnknownUnsupported(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		s := rapid.String().Draw(t, "s")
-		if len(s) < 0 {
-			t.Fatal("impossible")
+		f := rapid.Float64().Draw(t, "f")
+		if f != f {
+			t.Fatal("nan")
 		}
 	})
 }
